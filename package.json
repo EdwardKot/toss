@@ -1,0 +1,28 @@
+{
+  "name": "toss",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "零安装的 Android 照片到 Mac 直传工具。",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "node scripts/clean-output.mjs dist && tsc -p tsconfig.build.json && node scripts/copy-static.mjs dist && node scripts/verify-production.mjs",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server/index.js",
+    "test:unit": "node scripts/clean-output.mjs .test-dist && tsc -p tsconfig.test.json && node scripts/copy-static.mjs .test-dist && node --test .test-dist/server/*.test.js .test-dist/web/*.test.js && node scripts/clean-output.mjs .test-dist",
+    "test": "npm run test:unit && npm run build"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "ws": "^8.21.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "@types/qrcode": "^1.5.6",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.9.3"
+  }
+}
