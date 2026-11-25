@@ -1,9 +1,12 @@
 import {
+  decodeChunk,
   parseControl,
   sendControl,
   transferLane,
   type TransferMessage,
 } from "./transfer-protocol.js";
+
+const ACK_INTERVAL_BYTES = 1024 * 1024;
 
 export interface WritableFileLike {
   write(data: BufferSource): Promise<void>;
@@ -16,11 +19,22 @@ export interface FileHandleLike {
 }
 
 export interface DirectoryHandleLike {
+  readonly name?: string;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<FileHandleLike>;
   removeEntry(name: string): Promise<void>;
 }
 
-interface ReceiverCallbacks {
+export interface LazyDirectorySource {
+  readonly ready: boolean;
+  resolve(
+    batch: { fileCount: number; totalBytes: number },
+    signal: AbortSignal,
+  ): Promise<DirectoryHandleLike>;
+}
+
+export type DirectorySource = DirectoryHandleLike | LazyDirectorySource;
+
+export interface ReceiverCallbacks {
   onFile(name: string, index: number, total: number): void;
   onProgress(receivedBytes: number, totalBytes: number): void;
   onComplete(fileCount: number, totalBytes: number): void;
@@ -29,6 +43,7 @@ interface ReceiverCallbacks {
 
 interface ActiveBatch {
   id: string;
+  directory: DirectoryHandleLike;
   fileCount: number;
   totalBytes: number;
   startedFiles: number;
@@ -38,13 +53,19 @@ interface ActiveBatch {
 
 interface ActiveFile {
   id: string;
+  seq: number;
   name: string;
   lane: number;
   expectedBytes: number;
   receivedBytes: number;
+  unackedBytes: number;
   writable: WritableFileLike;
   endReceived: boolean;
   finalizing?: Promise<void>;
+}
+
+function isLazyDirectorySource(source: DirectorySource): source is LazyDirectorySource {
+  return typeof (source as LazyDirectorySource).resolve === "function";
 }
 
 function validNonNegativeInteger(value: unknown): value is number {
@@ -64,7 +85,7 @@ export function isSafeFileName(name: string): boolean {
 export class ReceiverTransfer {
   readonly #controlChannel: RTCDataChannel;
   readonly #channels = new Map<number, RTCDataChannel>();
-  readonly #directory: DirectoryHandleLike;
+  readonly #directorySource: DirectorySource;
   readonly #callbacks: ReceiverCallbacks;
   readonly #filesByLane = new Map<number, ActiveFile>();
   readonly #filesById = new Map<string, ActiveFile>();
@@ -72,25 +93,38 @@ export class ReceiverTransfer {
   readonly #laneQueues = new Map<number, Promise<void>>();
   #batch: ActiveBatch | undefined;
   #failed = false;
+  #highestSeq = 0;
+  #abortedMaxSeq = 0;
+  #waitingAbort: AbortController | undefined;
   #controlQueue = Promise.resolve();
 
   constructor(
     channel: RTCDataChannel,
-    directory: DirectoryHandleLike,
+    directorySource: DirectorySource,
     callbacks: ReceiverCallbacks,
   ) {
     this.#controlChannel = channel;
-    this.#directory = directory;
+    this.#directorySource = directorySource;
     this.#callbacks = callbacks;
     this.#channels.set(0, channel);
 
     channel.addEventListener("message", (event) => {
+      if (this.#waitingAbort) {
+        const parsed = parseControl(event.data);
+        if (parsed?.type === "batch-cancel") {
+          this.#waitingAbort.abort(new Error(parsed.message || "发送端已取消"));
+        }
+      }
       this.#controlQueue = this.#controlQueue
         .then(() => this.#handleControlChannelMessage(event.data))
         .catch((error) => this.#fail((error as Error).message));
     });
     channel.addEventListener("close", () => this.#channelClosed(0, channel));
     channel.addEventListener("error", () => this.#channelClosed(0, channel));
+  }
+
+  get receiving(): boolean {
+    return Boolean(this.#batch);
   }
 
   addChannel(channel: RTCDataChannel): void {
@@ -135,7 +169,10 @@ export class ReceiverTransfer {
       case "batch-cancel":
         await this.#cancelBatch(message);
         break;
+      case "batch-waiting":
+      case "batch-ready":
       case "file-ready":
+      case "file-ack":
       case "file-complete":
       case "batch-complete":
       case "transfer-error":
@@ -145,7 +182,7 @@ export class ReceiverTransfer {
 
   async #handleDataChannelMessage(lane: number, value: unknown): Promise<void> {
     if (!(value instanceof ArrayBuffer)) {
-      throw new Error("照片通道收到无效数据");
+      throw new Error("数据通道收到无效数据");
     }
     await this.#writeChunk(lane, value);
   }
@@ -157,15 +194,69 @@ export class ReceiverTransfer {
       message.fileCount === 0 ||
       !validNonNegativeInteger(message.totalBytes)
     ) {
-      throw new Error("照片批次信息无效");
+      throw new Error("文件批次信息无效");
     }
     if (this.#batch || this.#filesById.size > 0) {
-      throw new Error("上一批照片尚未完成");
+      throw new Error("上一批文件尚未完成");
     }
 
     this.#failed = false;
+
+    let directory: DirectoryHandleLike;
+    if (isLazyDirectorySource(this.#directorySource)) {
+      if (!this.#directorySource.ready) {
+        sendControl(this.#controlChannel, {
+          type: "batch-waiting",
+          batchId: message.batchId,
+          message: "等待电脑选择保存位置",
+        });
+      }
+      const abortController = new AbortController();
+      this.#waitingAbort = abortController;
+      try {
+        directory = await this.#directorySource.resolve(
+          {
+            fileCount: message.fileCount,
+            totalBytes: message.totalBytes,
+          },
+          abortController.signal,
+        );
+      } finally {
+        if (this.#waitingAbort === abortController) {
+          this.#waitingAbort = undefined;
+        }
+      }
+    } else {
+      directory = this.#directorySource;
+    }
+
+    if (this.#failed) {
+      return;
+    }
+
+    if (message.fileNames !== undefined) {
+      if (
+        !Array.isArray(message.fileNames) ||
+        message.fileNames.length !== message.fileCount
+      ) {
+        throw new Error("文件清单无效");
+      }
+      const seen = new Set<string>();
+      for (const name of message.fileNames) {
+        if (typeof name !== "string" || !isSafeFileName(name)) {
+          throw new Error("文件名无效");
+        }
+        if (seen.has(name) || await this.#fileExists(directory, name)) {
+          await this.#fail("同名文件已存在", name);
+          return;
+        }
+        seen.add(name);
+      }
+    }
+
     this.#batch = {
       id: message.batchId,
+      directory,
       fileCount: message.fileCount,
       totalBytes: message.totalBytes,
       startedFiles: 0,
@@ -173,6 +264,7 @@ export class ReceiverTransfer {
       receivedBytes: 0,
     };
     this.#callbacks.onProgress(0, message.totalBytes);
+    sendControl(this.#controlChannel, { type: "batch-ready", batchId: message.batchId });
   }
 
   async #startFile(message: Extract<TransferMessage, { type: "file-start" }>): Promise<void> {
@@ -183,13 +275,16 @@ export class ReceiverTransfer {
       !this.#batch ||
       message.batchId !== this.#batch.id ||
       typeof message.fileId !== "string" ||
+      !validNonNegativeInteger(message.seq) ||
+      message.seq === 0 ||
+      message.seq <= this.#highestSeq ||
       typeof message.name !== "string" ||
       !isSafeFileName(message.name) ||
       !validNonNegativeInteger(message.size) ||
       !validNonNegativeInteger(message.lane) ||
       message.lane > 2
     ) {
-      throw new Error("照片信息无效");
+      throw new Error("文件信息无效");
     }
     const lane = message.lane;
     if (
@@ -198,28 +293,34 @@ export class ReceiverTransfer {
       this.#filesById.has(message.fileId) ||
       this.#batch.startedFiles >= this.#batch.fileCount
     ) {
-      throw new Error("照片通道状态无效");
+      throw new Error("传输通道状态无效");
     }
-    if (this.#activeNames.has(message.name) || await this.#fileExists(message.name)) {
-      await this.#fail("同名照片已存在", message.name);
+    if (
+      this.#activeNames.has(message.name) ||
+      await this.#fileExists(this.#batch.directory, message.name)
+    ) {
+      await this.#fail("同名文件已存在", message.name);
       return;
     }
 
     let writable: WritableFileLike;
     try {
-      const handle = await this.#directory.getFileHandle(message.name, { create: true });
+      const handle = await this.#batch.directory.getFileHandle(message.name, { create: true });
       writable = await handle.createWritable();
     } catch (error) {
-      await this.#removePartial(message.name);
+      await this.#removePartial(this.#batch.directory, message.name);
       throw error;
     }
 
+    this.#highestSeq = message.seq;
     const file: ActiveFile = {
       id: message.fileId,
+      seq: message.seq,
       name: message.name,
       lane,
       expectedBytes: message.size,
       receivedBytes: 0,
+      unackedBytes: 0,
       writable,
       endReceived: false,
     };
@@ -232,24 +333,43 @@ export class ReceiverTransfer {
   }
 
   async #writeChunk(lane: number, buffer: ArrayBuffer): Promise<void> {
+    const frame = decodeChunk(buffer);
+    if (!frame) {
+      throw new Error("文件数据格式无效");
+    }
+    if (frame.seq <= this.#abortedMaxSeq) {
+      // Silently drop stale in-flight chunks from a previously cancelled/failed batch.
+      return;
+    }
     if (this.#failed) {
       return;
     }
     const file = this.#filesByLane.get(lane);
-    if (!file || !this.#batch) {
-      throw new Error("照片数据缺少开始信息");
+    if (!file || !this.#batch || file.seq !== frame.seq) {
+      throw new Error("文件数据缺少开始信息");
     }
-    if (file.receivedBytes + buffer.byteLength > file.expectedBytes) {
+    if (file.receivedBytes + frame.payload.byteLength > file.expectedBytes) {
       throw new Error(`${file.name} 数据超出预期大小`);
     }
 
-    await file.writable.write(new Uint8Array(buffer));
+    await file.writable.write(frame.payload);
     if (this.#failed) {
       return;
     }
-    file.receivedBytes += buffer.byteLength;
-    this.#batch.receivedBytes += buffer.byteLength;
+    file.receivedBytes += frame.payload.byteLength;
+    file.unackedBytes += frame.payload.byteLength;
+    this.#batch.receivedBytes += frame.payload.byteLength;
     this.#callbacks.onProgress(this.#batch.receivedBytes, this.#batch.totalBytes);
+
+    if (file.unackedBytes >= ACK_INTERVAL_BYTES && this.#controlChannel.readyState === "open") {
+      file.unackedBytes = 0;
+      sendControl(this.#controlChannel, {
+        type: "file-ack",
+        fileId: file.id,
+        bytes: file.receivedBytes,
+      });
+    }
+
     await this.#tryFinalize(file);
   }
 
@@ -259,22 +379,33 @@ export class ReceiverTransfer {
     }
     const file = this.#filesById.get(message.fileId);
     if (!file || !this.#batch || file.endReceived) {
-      throw new Error("照片结束信息无效");
+      throw new Error("文件结束信息无效");
     }
 
     const finish = async () => {
+      if (this.#failed) {
+        return;
+      }
       file.endReceived = true;
       await this.#tryFinalize(file);
     };
     if (file.lane === 0) {
       await finish();
     } else {
-      await this.#enqueueLane(file.lane, finish);
+      // Do not block #controlQueue while another lane flushes and closes its file handle.
+      void this.#enqueueLane(file.lane, finish)
+        .catch((error) => this.#fail((error as Error).message));
     }
   }
 
   async #tryFinalize(file: ActiveFile): Promise<void> {
-    if (!file.endReceived || file.receivedBytes !== file.expectedBytes) {
+    if (!file.endReceived) {
+      return;
+    }
+    if (file.receivedBytes !== file.expectedBytes) {
+      if (file.lane === 0) {
+        throw new Error(`${file.name} 接收不完整`);
+      }
       return;
     }
     if (file.finalizing) {
@@ -282,15 +413,20 @@ export class ReceiverTransfer {
       return;
     }
 
+    const directory = this.#batch?.directory;
     file.finalizing = (async () => {
       await file.writable.close();
       if (this.#failed || this.#filesById.get(file.id) !== file) {
-        await this.#removePartial(file.name);
+        if (directory) {
+          await this.#removePartial(directory, file.name);
+        }
         return;
       }
       const batch = this.#batch;
       if (!batch) {
-        await this.#removePartial(file.name);
+        if (directory) {
+          await this.#removePartial(directory, file.name);
+        }
         return;
       }
 
@@ -312,14 +448,14 @@ export class ReceiverTransfer {
       return;
     }
     if (!this.#batch || message.batchId !== this.#batch.id || this.#filesById.size > 0) {
-      throw new Error("照片批次结束信息无效");
+      throw new Error("文件批次结束信息无效");
     }
     if (
       this.#batch.startedFiles !== this.#batch.fileCount ||
       this.#batch.completedFiles !== this.#batch.fileCount ||
       this.#batch.receivedBytes !== this.#batch.totalBytes
     ) {
-      throw new Error("照片批次接收不完整");
+      throw new Error("文件批次接收不完整");
     }
 
     const batch = this.#batch;
@@ -347,14 +483,16 @@ export class ReceiverTransfer {
     }
 
     this.#failed = true;
-    await this.#abortPartials();
+    this.#abortedMaxSeq = Math.max(this.#abortedMaxSeq, this.#highestSeq);
+    const directory = this.#batch.directory;
+    await this.#abortPartials(directory);
     this.#batch = undefined;
     this.#callbacks.onError(message.message);
   }
 
-  async #fileExists(name: string): Promise<boolean> {
+  async #fileExists(directory: DirectoryHandleLike, name: string): Promise<boolean> {
     try {
-      await this.#directory.getFileHandle(name);
+      await directory.getFileHandle(name);
       return true;
     } catch (error) {
       if (error instanceof DOMException && error.name === "NotFoundError") {
@@ -379,6 +517,9 @@ export class ReceiverTransfer {
       return;
     }
     this.#channels.delete(lane);
+    if (lane === 0 && this.#waitingAbort) {
+      this.#waitingAbort.abort(new Error("传输连接已断开"));
+    }
     const file = this.#filesByLane.get(lane);
     if (this.#batch && (lane === 0 || file)) {
       void this.#fail("传输连接已断开", file?.name);
@@ -390,7 +531,11 @@ export class ReceiverTransfer {
       return;
     }
     this.#failed = true;
-    await this.#abortPartials();
+    this.#abortedMaxSeq = Math.max(this.#abortedMaxSeq, this.#highestSeq);
+    const directory = this.#batch?.directory;
+    if (directory) {
+      await this.#abortPartials(directory);
+    }
     this.#batch = undefined;
 
     if (this.#controlChannel.readyState === "open") {
@@ -403,7 +548,7 @@ export class ReceiverTransfer {
     this.#callbacks.onError(fileName ? `${fileName}：${message}` : message);
   }
 
-  async #abortPartials(): Promise<void> {
+  async #abortPartials(directory: DirectoryHandleLike): Promise<void> {
     const files = [...this.#filesById.values()];
     this.#filesByLane.clear();
     this.#filesById.clear();
@@ -418,13 +563,13 @@ export class ReceiverTransfer {
       } catch {
         // The stream may already be closed after an underlying write failure.
       }
-      await this.#removePartial(file.name);
+      await this.#removePartial(directory, file.name);
     }));
   }
 
-  async #removePartial(name: string): Promise<void> {
+  async #removePartial(directory: DirectoryHandleLike, name: string): Promise<void> {
     try {
-      await this.#directory.removeEntry(name);
+      await directory.removeEntry(name);
     } catch {
       // Keep the original error as the user-facing failure.
     }

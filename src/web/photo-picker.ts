@@ -33,27 +33,11 @@ const PHOTO_MIME_TYPES = new Set([
   "image/webp",
 ]);
 
-const PHOTO_TYPES = [{
-  description: "照片",
-  accept: {
-    "image/*": [
-      ".jpg",
-      ".jpeg",
-      ".png",
-      ".webp",
-      ".heic",
-      ".heif",
-      ".avif",
-      ".gif",
-    ],
-  },
-}];
-
 export function canUseFileSystemPhotoPicker(pickerWindow: Window = window): boolean {
   return typeof (pickerWindow as OpenFilePickerWindow).showOpenFilePicker === "function";
 }
 
-export async function openPhotosWithFileSystemPicker(
+export async function openFilesWithFileSystemPicker(
   pickerWindow: Window = window,
 ): Promise<File[]> {
   const openFilePicker = (pickerWindow as OpenFilePickerWindow).showOpenFilePicker?.bind(pickerWindow);
@@ -62,10 +46,7 @@ export async function openPhotosWithFileSystemPicker(
   }
 
   const handles = await openFilePicker({
-    excludeAcceptAllOption: true,
     multiple: true,
-    startIn: "pictures",
-    types: PHOTO_TYPES,
   });
   return Promise.all(handles.map((handle) => handle.getFile()));
 }

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { DownloadDirectory, type SavedDownload } from "./mobile-sink.js";
 import {
   ReceiverTransfer,
   type DirectoryHandleLike,
   type WritableFileLike,
 } from "./receiver-transfer.js";
 import { SenderTransfer } from "./sender-transfer.js";
+import { encodeChunk, REVERSE_CHANNEL_LABEL } from "./transfer-protocol.js";
 
 class FakeDataChannel extends EventTarget {
   readonly label: string;
@@ -15,6 +17,7 @@ class FakeDataChannel extends EventTarget {
   binaryMessages = 0;
   drainEvents = 0;
   closeAfterBinary: number | undefined;
+  stallBackpressure = false;
   peer?: FakeDataChannel;
   #drainScheduled = false;
 
@@ -32,7 +35,7 @@ class FakeDataChannel extends EventTarget {
         this.close();
         return;
       }
-      if (this.bufferedAmount > 4 * 1024 * 1024 && !this.#drainScheduled) {
+      if (!this.stallBackpressure && this.bufferedAmount > 4 * 1024 * 1024 && !this.#drainScheduled) {
         this.#drainScheduled = true;
         queueMicrotask(() => {
           this.bufferedAmount = 0;
@@ -66,6 +69,7 @@ class FakeDataChannel extends EventTarget {
 }
 
 class MemoryDirectory implements DirectoryHandleLike {
+  readonly name = "Toss Test";
   readonly files = new Map<string, Uint8Array>();
 
   async getFileHandle(name: string, options?: { create?: boolean }) {
@@ -106,14 +110,14 @@ class MemoryDirectory implements DirectoryHandleLike {
   }
 }
 
-function photo(name: string, bytes: number[]): File {
-  return photoBytes(name, new Uint8Array(bytes));
+function makeFile(name: string, bytes: number[], type = "image/jpeg"): File {
+  return fileBytes(name, new Uint8Array(bytes), type);
 }
 
-function photoBytes(name: string, bytes: Uint8Array): File {
+function fileBytes(name: string, bytes: Uint8Array, type = "application/octet-stream"): File {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  const blob = new Blob([copy.buffer], { type: "image/jpeg" });
+  const blob = new Blob([copy.buffer], { type });
   Object.defineProperties(blob, {
     name: { value: name },
     lastModified: { value: 1_786_518_000_000 },
@@ -129,7 +133,7 @@ function channelPair(label = "toss"): [FakeDataChannel, FakeDataChannel] {
   return [left, right];
 }
 
-test("transfers multiple photos in order and confirms exact bytes", async () => {
+test("transfers multiple arbitrary files in order and confirms exact bytes", async () => {
   const [senderChannel, receiverChannel] = channelPair();
   const directory = new MemoryDirectory();
   let completedFiles = 0;
@@ -149,16 +153,16 @@ test("transfers multiple photos in order and confirms exact bytes", async () => 
   });
 
   await sender.send([
-    photo("IMG_0001.jpg", [1, 2, 3]),
-    photo("IMG_0002.jpg", [4, 5, 6, 7]),
+    makeFile("IMG_0001.jpg", [1, 2, 3], "image/jpeg"),
+    makeFile("notes.pdf", [4, 5, 6, 7], "application/pdf"),
   ]);
 
   assert.equal(completedFiles, 2);
   assert.deepEqual([...directory.files.get("IMG_0001.jpg") ?? []], [1, 2, 3]);
-  assert.deepEqual([...directory.files.get("IMG_0002.jpg") ?? []], [4, 5, 6, 7]);
+  assert.deepEqual([...directory.files.get("notes.pdf") ?? []], [4, 5, 6, 7]);
 });
 
-test("uses three bounded lanes and preserves every photo byte", async () => {
+test("uses three bounded lanes and preserves every byte", async () => {
   const [senderControl, receiverControl] = channelPair("toss");
   const [senderLaneOne, receiverLaneOne] = channelPair("toss-1");
   const [senderLaneTwo, receiverLaneTwo] = channelPair("toss-2");
@@ -188,12 +192,12 @@ test("uses three bounded lanes and preserves every photo byte", async () => {
   sender.addChannel(senderLaneTwo as unknown as RTCDataChannel);
 
   const files = [
-    photo("IMG_0001.jpg", [1, 2, 3]),
-    photo("IMG_0002.jpg", [4, 5, 6, 7]),
-    photo("IMG_0003.jpg", [8, 9]),
-    photo("IMG_0004.jpg", [10, 11, 12]),
-    photo("IMG_0005.jpg", [13]),
-    photo("IMG_0006.jpg", [14, 15, 16, 17]),
+    makeFile("IMG_0001.jpg", [1, 2, 3]),
+    makeFile("IMG_0002.jpg", [4, 5, 6, 7]),
+    makeFile("IMG_0003.jpg", [8, 9]),
+    makeFile("IMG_0004.jpg", [10, 11, 12]),
+    makeFile("IMG_0005.jpg", [13]),
+    makeFile("IMG_0006.jpg", [14, 15, 16, 17]),
   ];
   await sender.send(files);
 
@@ -206,7 +210,7 @@ test("uses three bounded lanes and preserves every photo byte", async () => {
   }
 });
 
-test("chunks a large photo, applies backpressure, and preserves every byte", async () => {
+test("chunks a large file, applies sender and receiver ack backpressure, and preserves every byte", async () => {
   const [senderChannel, receiverChannel] = channelPair();
   const directory = new MemoryDirectory();
   new ReceiverTransfer(receiverChannel as unknown as RTCDataChannel, directory, {
@@ -226,7 +230,7 @@ test("chunks a large photo, applies backpressure, and preserves every byte", asy
     source[index] = index % 251;
   }
 
-  await sender.send([photoBytes("IMG_LARGE.jpg", source)]);
+  await sender.send([fileBytes("IMG_LARGE.jpg", source, "image/jpeg")]);
 
   const received = directory.files.get("IMG_LARGE.jpg");
   assert.ok(received);
@@ -235,10 +239,10 @@ test("chunks a large photo, applies backpressure, and preserves every byte", asy
   assert.deepEqual(received, source);
 });
 
-test("does not overwrite an existing photo", async () => {
+test("preflight rejects existing or duplicate file names before writing any file", async () => {
   const [senderChannel, receiverChannel] = channelPair();
   const directory = new MemoryDirectory();
-  directory.files.set("IMG_0001.jpg", new Uint8Array([9, 9]));
+  directory.files.set("IMG_0002.jpg", new Uint8Array([9, 9]));
   new ReceiverTransfer(receiverChannel as unknown as RTCDataChannel, directory, {
     onFile() {},
     onProgress() {},
@@ -251,13 +255,75 @@ test("does not overwrite an existing photo", async () => {
   });
 
   await assert.rejects(
-    sender.send([photo("IMG_0001.jpg", [1, 2, 3])]),
-    /同名照片已存在/,
+    sender.send([
+      makeFile("IMG_0001.jpg", [1, 2, 3]),
+      makeFile("IMG_0002.jpg", [4, 5, 6]),
+    ]),
+    /同名文件已存在/,
   );
-  assert.deepEqual([...directory.files.get("IMG_0001.jpg") ?? []], [9, 9]);
+  assert.equal(directory.files.has("IMG_0001.jpg"), false);
+  assert.deepEqual([...directory.files.get("IMG_0002.jpg") ?? []], [9, 9]);
+
+  await assert.rejects(
+    sender.send([
+      makeFile("IMG_DUP.jpg", [1, 2, 3]),
+      makeFile("IMG_DUP.jpg", [4, 5, 6]),
+    ]),
+    /同名文件已存在/,
+  );
+  assert.equal(directory.files.has("IMG_DUP.jpg"), false);
 });
 
-test("rejects duplicate names across parallel lanes and removes partial files", async () => {
+test("supports lazy directory selection on the computer with batch-waiting notice", async () => {
+  const [senderChannel, receiverChannel] = channelPair();
+  const directory = new MemoryDirectory();
+  let waitingMessage = "";
+  let releaseDirectory: ((dir: DirectoryHandleLike) => void) | undefined;
+  let picked = false;
+
+  new ReceiverTransfer(
+    receiverChannel as unknown as RTCDataChannel,
+    {
+      get ready() {
+        return picked;
+      },
+      resolve() {
+        return new Promise<DirectoryHandleLike>((resolve) => {
+          releaseDirectory = (dir) => {
+            picked = true;
+            resolve(dir);
+          };
+        });
+      },
+    },
+    {
+      onFile() {},
+      onProgress() {},
+      onComplete() {},
+      onError(message) {
+        assert.fail(message);
+      },
+    },
+  );
+  const sender = new SenderTransfer(senderChannel as unknown as RTCDataChannel, {
+    onFile() {},
+    onProgress() {},
+    onWaiting(message) {
+      waitingMessage = message;
+    },
+  });
+
+  const sending = sender.send([makeFile("lazy.jpg", [7, 8, 9])]);
+  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  assert.equal(waitingMessage, "等待电脑选择保存位置");
+  assert.ok(releaseDirectory);
+
+  releaseDirectory(directory);
+  await sending;
+  assert.deepEqual([...directory.files.get("lazy.jpg") ?? []], [7, 8, 9]);
+});
+
+test("aborts stalled backpressure waiter immediately when another lane fails", async () => {
   const [senderControl, receiverControl] = channelPair("toss");
   const [senderLaneOne, receiverLaneOne] = channelPair("toss-1");
   const directory = new MemoryDirectory();
@@ -273,15 +339,56 @@ test("rejects duplicate names across parallel lanes and removes partial files", 
   });
   sender.addChannel(senderLaneOne as unknown as RTCDataChannel);
 
+  // Force lane 0 to stay stuck above HIGH_WATER_MARK without draining while lane 1 closes.
+  senderControl.stallBackpressure = true;
+  senderLaneOne.closeAfterBinary = 1;
+
+  const big = new Uint8Array(5 * 1024 * 1024);
   await assert.rejects(
     sender.send([
-      photo("IMG_SAME.jpg", [1, 2, 3]),
-      photo("IMG_SAME.jpg", [4, 5, 6]),
+      fileBytes("BIG_STALLED.bin", big),
+      makeFile("SMALL_CLOSES.jpg", [4, 5, 6]),
     ]),
-    /同名照片已存在/,
+    /传输连接已断开/,
   );
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(directory.files.has("IMG_SAME.jpg"), false);
+  assert.equal(sender.sending, false);
+});
+
+test("ignores stale in-flight chunks from a cancelled batch so the next batch stays intact", async () => {
+  const [senderControl, receiverControl] = channelPair("toss");
+  const [senderLaneOne, receiverLaneOne] = channelPair("toss-1");
+  const directory = new MemoryDirectory();
+  const receiver = new ReceiverTransfer(
+    receiverControl as unknown as RTCDataChannel,
+    directory,
+    { onFile() {}, onProgress() {}, onComplete() {}, onError() {} },
+  );
+  receiver.addChannel(receiverLaneOne as unknown as RTCDataChannel);
+  const sender = new SenderTransfer(senderControl as unknown as RTCDataChannel, {
+    onFile() {},
+    onProgress() {},
+  });
+  sender.addChannel(senderLaneOne as unknown as RTCDataChannel);
+
+  // Batch 1 starts and then gets aborted via lane 1 closure on another lane?
+  // Simulate batch 1 failure on lane 0 via duplicate after seq 1 starts, or inject stale seq 1 frame before batch 2.
+  await sender.send([makeFile("FIRST.jpg", [1, 2, 3])]);
+  // Force a failed batch 2 (triggers #abortedMaxSeq update) via batch-cancel after seq 1.
+  directory.files.set("EXISTS.jpg", new Uint8Array([9]));
+  await assert.rejects(sender.send([makeFile("EXISTS.jpg", [1])]), /同名文件已存在/);
+
+  // Inject a stale chunk carrying old seq=1 on lane 1 right before batch 3 runs.
+  receiverLaneOne.dispatchEvent(
+    new MessageEvent("message", { data: encodeChunk(1, new Uint8Array([99, 99, 99]).buffer) }),
+  );
+
+  await sender.send([
+    makeFile("CLEAN_A.jpg", [10, 11]),
+    makeFile("CLEAN_B.jpg", [20, 21, 22]),
+  ]);
+
+  assert.deepEqual([...directory.files.get("CLEAN_A.jpg") ?? []], [10, 11]);
+  assert.deepEqual([...directory.files.get("CLEAN_B.jpg") ?? []], [20, 21, 22]);
 });
 
 test("stops every lane and removes partial files when one data lane closes", async () => {
@@ -303,12 +410,93 @@ test("stops every lane and removes partial files when one data lane closes", asy
 
   await assert.rejects(
     sender.send([
-      photo("IMG_CONTROL.jpg", [1, 2, 3]),
-      photo("IMG_CLOSED.jpg", [4, 5, 6]),
+      makeFile("IMG_CONTROL.jpg", [1, 2, 3]),
+      makeFile("IMG_CLOSED.jpg", [4, 5, 6]),
     ]),
     /传输连接已断开/,
   );
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(directory.files.has("IMG_CONTROL.jpg"), false);
   assert.equal(directory.files.has("IMG_CLOSED.jpg"), false);
+});
+
+test("supports simultaneous bidirectional transfer using dedicated reverse channel", async () => {
+  const [phoneToMacControl, macReceiveControl] = channelPair("toss");
+  const [macToPhoneChannel, phoneReceiveChannel] = channelPair(REVERSE_CHANNEL_LABEL);
+  const macDirectory = new MemoryDirectory();
+  const mobileSaved: SavedDownload[] = [];
+  const mobileDirectory = new DownloadDirectory({
+    onSaved: (item) => mobileSaved.push(item),
+    getOpfsRoot: async () => undefined,
+    triggerAnchor() {},
+  });
+
+  new ReceiverTransfer(macReceiveControl as unknown as RTCDataChannel, macDirectory, {
+    onFile() {},
+    onProgress() {},
+    onComplete() {},
+    onError(message) {
+      assert.fail(message);
+    },
+  });
+  new ReceiverTransfer(phoneReceiveChannel as unknown as RTCDataChannel, mobileDirectory, {
+    onFile() {},
+    onProgress() {},
+    onComplete() {},
+    onError(message) {
+      assert.fail(message);
+    },
+  });
+
+  const phoneSender = new SenderTransfer(phoneToMacControl as unknown as RTCDataChannel, {
+    onFile() {},
+    onProgress() {},
+  });
+  const macSender = new SenderTransfer(macToPhoneChannel as unknown as RTCDataChannel, {
+    onFile() {},
+    onProgress() {},
+  });
+
+  await Promise.all([
+    phoneSender.send([makeFile("from-phone.jpg", [1, 2, 3, 4])]),
+    macSender.send([makeFile("from-mac.pdf", [5, 6, 7], "application/pdf")]),
+  ]);
+
+  assert.deepEqual([...macDirectory.files.get("from-phone.jpg") ?? []], [1, 2, 3, 4]);
+  assert.equal(mobileSaved.length, 1);
+  assert.equal(mobileSaved[0]?.name, "from-mac.pdf");
+  assert.equal(mobileSaved[0]?.size, 3);
+  mobileDirectory.disposeAll();
+});
+
+test("fails immediately if a file is truncated while being read", async () => {
+  const [senderChannel, receiverChannel] = channelPair();
+  const directory = new MemoryDirectory();
+  new ReceiverTransfer(receiverChannel as unknown as RTCDataChannel, directory, {
+    onFile() {},
+    onProgress() {},
+    onComplete() {},
+    onError() {},
+  });
+  const sender = new SenderTransfer(senderChannel as unknown as RTCDataChannel, {
+    onFile() {},
+    onProgress() {},
+  });
+
+  const truncatedFile = {
+    name: "vanished.bin",
+    size: 100,
+    type: "application/octet-stream",
+    lastModified: 1,
+    slice() {
+      return new Blob([new Uint8Array([1, 2, 3])]);
+    },
+  } as unknown as File;
+
+  await assert.rejects(
+    sender.send([truncatedFile]),
+    /读取失败/,
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(directory.files.has("vanished.bin"), false);
 });

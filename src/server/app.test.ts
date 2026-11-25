@@ -26,7 +26,7 @@ function nextMessage(socket: WebSocket, type: string): Promise<Record<string, un
   });
 }
 
-test("serves the Chinese app and relays signaling between one pair", async () => {
+test("serves the Chinese app, enforces receiver token, and relays signaling between one pair", async () => {
   const app = createTossServer({
     host: "127.0.0.1",
     port: 0,
@@ -51,14 +51,26 @@ test("serves the Chinese app and relays signaling between one pair", async () =>
   assert.equal(sessionResponse.status, 201);
   const session = await sessionResponse.json() as {
     sessionId: string;
+    receiverToken: string;
     senderUrl: string;
     qrSvg: string;
   };
   assert.match(session.sessionId, /^[A-Za-z0-9_-]{24}$/);
+  assert.match(session.receiverToken, /^[A-Za-z0-9_-]{24}$/);
   assert.equal(session.senderUrl, `${origin}/s/${session.sessionId}`);
+  assert.equal(session.senderUrl.includes(session.receiverToken), false);
   assert.match(session.qrSvg, /^<svg/);
 
-  const receiverUrl = `${origin.replace("http", "ws")}/ws?session=${session.sessionId}&role=receiver`;
+  const unauthorizedReceiver = new WebSocket(
+    `${origin.replace("http", "ws")}/ws?session=${session.sessionId}&role=receiver`,
+    { origin },
+  );
+  const authError = nextMessage(unauthorizedReceiver, "error");
+  await once(unauthorizedReceiver, "open");
+  assert.equal((await authError).code, "receiver_unauthorized");
+  await once(unauthorizedReceiver, "close");
+
+  const receiverUrl = `${origin.replace("http", "ws")}/ws?session=${session.sessionId}&role=receiver&token=${session.receiverToken}`;
   const receiver = new WebSocket(receiverUrl, { origin });
   const receiverReady = nextMessage(receiver, "ready");
   await once(receiver, "open");
@@ -87,7 +99,40 @@ test("serves the Chinese app and relays signaling between one pair", async () =>
   await Promise.all([once(receiver, "close"), once(sender, "close")]);
 });
 
-test("rate limits public session creation", async (context) => {
+test("blocks spoofed X-Forwarded-Host origin when PUBLIC_BASE_URL is configured", async (context) => {
+  const app = createTossServer({
+    host: "127.0.0.1",
+    port: 0,
+    publicBaseUrl: new URL("https://toss.example.com/"),
+    iceServers: [],
+  });
+  app.server.listen(0, "127.0.0.1");
+  await once(app.server, "listening");
+  context.after(() => app.close());
+
+  const address = app.server.address();
+  assert.ok(address && typeof address === "object");
+  const endpoint = `http://127.0.0.1:${address.port}/api/sessions`;
+
+  const spoofed = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Origin: "https://evil.example",
+      "X-Forwarded-Host": "evil.example",
+    },
+  });
+  assert.equal(spoofed.status, 403);
+
+  const localDev = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Origin: `http://127.0.0.1:${address.port}`,
+    },
+  });
+  assert.equal(localDev.status, 201);
+});
+
+test("rate limits public session creation per client", async (context) => {
   const app = createTossServer({
     host: "127.0.0.1",
     port: 0,

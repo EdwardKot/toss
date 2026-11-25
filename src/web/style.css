@@ -57,6 +57,12 @@ button {
   background: rgba(255, 255, 255, 0.82);
   box-shadow: 0 22px 70px rgba(43, 39, 29, 0.08);
   backdrop-filter: blur(20px);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.panel.is-dragging {
+  border-color: #171714;
+  box-shadow: 0 22px 70px rgba(43, 39, 29, 0.14), inset 0 0 0 2px rgba(23, 23, 20, 0.14);
 }
 
 .center-stack {
@@ -65,11 +71,20 @@ button {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 18px;
+  gap: 16px;
+}
+
+.action-group,
+.folder-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
 }
 
 .primary {
-  min-width: 180px;
+  min-width: 188px;
   min-height: 52px;
   padding: 0 24px;
   border: 0;
@@ -79,24 +94,52 @@ button {
   font-size: 16px;
   font-weight: 650;
   cursor: pointer;
-  transition: transform 120ms ease, opacity 120ms ease;
+  transition: transform 120ms ease, opacity 120ms ease, background-color 120ms ease;
 }
 
-.primary:hover:not(:disabled) {
+.secondary {
+  min-height: 40px;
+  padding: 0 18px;
+  border: 1px solid rgba(23, 23, 20, 0.14);
+  border-radius: 999px;
+  color: #2b2924;
+  background: rgba(244, 242, 237, 0.72);
+  font-size: 14px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: transform 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.secondary[data-urgent="true"] {
+  min-height: 48px;
+  padding: 0 22px;
+  border-color: transparent;
+  color: #fff;
+  background: #237347;
+  font-size: 15px;
+  font-weight: 640;
+}
+
+.primary:hover:not(:disabled),
+.secondary:hover:not(:disabled) {
   transform: translateY(-1px);
 }
 
-.primary:active:not(:disabled) {
+.primary:active:not(:disabled),
+.secondary:active:not(:disabled) {
   transform: translateY(1px);
 }
 
-.primary:disabled {
+.primary:disabled,
+.secondary:disabled {
   cursor: default;
   opacity: 0.35;
 }
 
 .primary:focus-visible,
-.text-button:focus-visible {
+.secondary:focus-visible,
+.text-button:focus-visible,
+.download-chip:focus-visible {
   outline: 3px solid rgba(38, 103, 255, 0.28);
   outline-offset: 3px;
 }
@@ -166,6 +209,49 @@ button {
   border-radius: inherit;
   background: #171714;
   transition: width 100ms linear;
+}
+
+.download-box {
+  width: 100%;
+  padding-top: 12px;
+  border-top: 1px solid rgba(23, 23, 20, 0.08);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.download-hint {
+  margin: 0;
+  color: #747169;
+  font-size: 12px;
+  text-align: center;
+}
+
+.download-list {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.download-chip {
+  max-width: 100%;
+  padding: 7px 14px;
+  border: 1px solid rgba(23, 23, 20, 0.14);
+  border-radius: 999px;
+  color: #171714;
+  background: #f4f2ed;
+  font-size: 13px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.download-chip:hover {
+  background: #eae6dc;
 }
 
 .text-button {

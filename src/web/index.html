@@ -13,42 +13,63 @@
     <main class="shell">
       <header class="brand">
         <h1>Toss</h1>
-        <p>手机照片，直接到电脑。</p>
+        <p>浏览器直连，文件与照片随手互传。</p>
       </header>
 
       <section id="receiver-view" class="panel" hidden>
-        <div id="receiver-start" class="center-stack">
-          <button id="choose-directory" class="primary" type="button">选择保存位置</button>
-          <p id="receiver-hint" class="hint">Chrome 或 Edge</p>
-        </div>
-
-        <div id="receiver-session" class="center-stack" hidden>
-          <div class="qr-frame">
-            <img id="qr-code" alt="手机扫码发送照片">
+        <div class="center-stack">
+          <div id="qr-frame" class="qr-frame" hidden>
+            <img id="qr-code" alt="手机扫码连接">
           </div>
-          <p id="receiver-status" class="status" aria-live="polite">等待手机扫码</p>
+
+          <p id="receiver-status" class="status" aria-live="polite">正在准备二维码</p>
+
+          <div id="receiver-actions" class="action-group" hidden>
+            <button id="receiver-send" class="primary" type="button" disabled>选择文件发送</button>
+            <input id="receiver-file-input" type="file" multiple hidden>
+            <p class="hint">或直接拖拽文件到这里发给手机</p>
+          </div>
+
+          <div id="receiver-folder-row" class="folder-row" hidden>
+            <button id="choose-directory" class="secondary" type="button">选择保存位置</button>
+            <button id="cancel-directory" class="text-button" type="button" hidden>取消接收</button>
+            <p id="receiver-hint" class="hint" hidden></p>
+          </div>
+
           <div id="receiver-progress" class="progress-block" hidden>
             <div class="progress-copy">
-              <span id="receiver-file">正在接收</span>
+              <span id="receiver-file">正在传输</span>
               <span id="receiver-percent">0%</span>
             </div>
             <div class="progress-track"><div id="receiver-bar" class="progress-bar"></div></div>
           </div>
-          <button id="receiver-restart" class="text-button" type="button" hidden>重新开始</button>
+
+          <div id="receiver-downloads" class="download-box" hidden>
+            <p class="download-hint">已尝试自动保存；如未开始下载，请点击文件保存</p>
+            <div id="receiver-download-list" class="download-list"></div>
+          </div>
+
+          <button id="receiver-restart" class="text-button" type="button" hidden>重新配对</button>
         </div>
       </section>
 
       <section id="sender-view" class="panel" hidden>
         <div class="center-stack">
-          <button id="choose-photos" class="primary" type="button" disabled>选择照片</button>
+          <button id="choose-photos" class="primary" type="button" disabled>选择文件发送</button>
           <input id="photo-input" type="file" multiple hidden>
           <p id="sender-status" class="status" aria-live="polite">正在连接</p>
+
           <div id="sender-progress" class="progress-block" hidden>
             <div class="progress-copy">
-              <span id="sender-file">正在发送</span>
+              <span id="sender-file">正在传输</span>
               <span id="sender-percent">0%</span>
             </div>
             <div class="progress-track"><div id="sender-bar" class="progress-bar"></div></div>
+          </div>
+
+          <div id="sender-downloads" class="download-box" hidden>
+            <p class="download-hint">已保存到下载目录（图片会自动进入相册）；如未开始请点击保存</p>
+            <div id="sender-download-list" class="download-list"></div>
           </div>
         </div>
       </section>

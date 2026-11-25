@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { PeerRole } from "./signaling.js";
 
 export interface SocketLike {
@@ -9,6 +9,7 @@ export interface SocketLike {
 
 interface Session {
   readonly id: string;
+  readonly receiverToken: string;
   readonly createdAt: number;
   expiresAt: number;
   receiver: SocketLike | undefined;
@@ -19,10 +20,24 @@ export type AttachResult =
   | { ok: true; expiresAt: number; peer?: SocketLike }
   | {
       ok: false;
-      code: "session_not_found" | "receiver_exists" | "receiver_unavailable" | "session_busy";
+      code:
+        | "session_not_found"
+        | "receiver_unauthorized"
+        | "receiver_exists"
+        | "receiver_unavailable"
+        | "session_busy";
     };
 
 const SOCKET_OPEN = 1;
+
+function tokenMatches(expected: string, actual: string | undefined): boolean {
+  if (!actual) {
+    return false;
+  }
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(actual, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
+}
 
 export class SessionStore {
   readonly #sessions = new Map<string, Session>();
@@ -47,7 +62,7 @@ export class SessionStore {
     return this.#sessions.size;
   }
 
-  create(): { id: string; expiresAt: number } {
+  create(): { id: string; receiverToken: string; expiresAt: number } {
     this.cleanupExpired();
     if (this.#sessions.size >= this.#maxSessions) {
       throw new Error("active_session_limit");
@@ -57,17 +72,19 @@ export class SessionStore {
     while (this.#sessions.has(id)) {
       id = randomBytes(18).toString("base64url");
     }
+    const receiverToken = randomBytes(18).toString("base64url");
 
     const createdAt = this.#now();
     const session: Session = {
       id,
+      receiverToken,
       createdAt,
       expiresAt: createdAt + this.#waitingTtlMs,
       receiver: undefined,
       sender: undefined,
     };
     this.#sessions.set(id, session);
-    return { id, expiresAt: session.expiresAt };
+    return { id, receiverToken, expiresAt: session.expiresAt };
   }
 
   has(id: string): boolean {
@@ -75,7 +92,7 @@ export class SessionStore {
     return this.#sessions.has(id);
   }
 
-  attach(id: string, role: PeerRole, socket: SocketLike): AttachResult {
+  attach(id: string, role: PeerRole, socket: SocketLike, token?: string): AttachResult {
     this.cleanupExpired();
     const session = this.#sessions.get(id);
     if (!session) {
@@ -83,6 +100,9 @@ export class SessionStore {
     }
 
     if (role === "receiver") {
+      if (!tokenMatches(session.receiverToken, token)) {
+        return { ok: false, code: "receiver_unauthorized" };
+      }
       if (session.receiver && session.receiver.readyState === SOCKET_OPEN) {
         return { ok: false, code: "receiver_exists" };
       }

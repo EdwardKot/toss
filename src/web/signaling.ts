@@ -30,12 +30,19 @@ function isServerMessage(value: unknown): value is ServerMessage {
 export class SignalingClient {
   readonly #sessionId: string;
   readonly #role: PeerRole;
+  readonly #token: string | undefined;
   readonly #callbacks: SignalingCallbacks;
   #socket?: WebSocket;
 
-  constructor(sessionId: string, role: PeerRole, callbacks: SignalingCallbacks) {
+  constructor(
+    sessionId: string,
+    role: PeerRole,
+    callbacks: SignalingCallbacks,
+    token?: string,
+  ) {
     this.#sessionId = sessionId;
     this.#role = role;
+    this.#token = token;
     this.#callbacks = callbacks;
   }
 
@@ -44,6 +51,9 @@ export class SignalingClient {
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.searchParams.set("session", this.#sessionId);
     url.searchParams.set("role", this.#role);
+    if (this.#token) {
+      url.searchParams.set("token", this.#token);
+    }
 
     await new Promise<void>((resolve, reject) => {
       let ready = false;

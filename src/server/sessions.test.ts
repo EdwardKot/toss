@@ -17,14 +17,23 @@ class FakeSocket implements SocketLike {
   }
 }
 
-test("pairs one receiver with one sender", () => {
+test("pairs one receiver with one sender and requires receiver token", () => {
   let now = 1_000;
   const sessions = new SessionStore({ now: () => now });
   const session = sessions.create();
   const receiver = new FakeSocket();
   const sender = new FakeSocket();
 
-  assert.equal(sessions.attach(session.id, "receiver", receiver).ok, true);
+  assert.deepEqual(sessions.attach(session.id, "receiver", receiver), {
+    ok: false,
+    code: "receiver_unauthorized",
+  });
+  assert.deepEqual(sessions.attach(session.id, "receiver", receiver, "wrong-token"), {
+    ok: false,
+    code: "receiver_unauthorized",
+  });
+
+  assert.equal(sessions.attach(session.id, "receiver", receiver, session.receiverToken).ok, true);
   const senderResult = sessions.attach(session.id, "sender", sender);
   assert.equal(senderResult.ok, true);
   assert.equal(sessions.peerFor(session.id, "receiver", receiver), sender);
@@ -45,7 +54,7 @@ test("expires an unused session and closes its socket", () => {
   const sessions = new SessionStore({ now: () => now, waitingTtlMs: 100 });
   const session = sessions.create();
   const receiver = new FakeSocket();
-  sessions.attach(session.id, "receiver", receiver);
+  sessions.attach(session.id, "receiver", receiver, session.receiverToken);
 
   now += 101;
   sessions.cleanupExpired();

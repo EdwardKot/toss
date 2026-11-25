@@ -1,17 +1,18 @@
+import { DownloadDirectory, type SavedDownload } from "./mobile-sink.js";
 import { PeerSession } from "./peer.js";
 import {
   canUseFileSystemPhotoPicker,
-  isSupportedPhoto,
-  openPhotosWithFileSystemPicker,
+  openFilesWithFileSystemPicker,
 } from "./photo-picker.js";
 import {
   ReceiverTransfer,
   type DirectoryHandleLike,
+  type DirectorySource,
 } from "./receiver-transfer.js";
 import { canChoosePhotos } from "./sender-controls.js";
 import { SenderTransfer } from "./sender-transfer.js";
 import { SignalingClient, type ServerMessage } from "./signaling.js";
-import { transferLane } from "./transfer-protocol.js";
+import { isReverseChannel, transferLane } from "./transfer-protocol.js";
 
 interface AppConfig {
   iceServers: RTCIceServer[];
@@ -19,13 +20,18 @@ interface AppConfig {
 
 interface SessionResponse {
   sessionId: string;
+  receiverToken: string;
   senderUrl: string;
   expiresAt: number;
   qrSvg: string;
 }
 
 interface DirectoryPickerWindow extends Window {
-  showDirectoryPicker(options?: { mode?: "read" | "readwrite" }): Promise<DirectoryHandleLike>;
+  showDirectoryPicker?(options?: { mode?: "read" | "readwrite" }): Promise<DirectoryHandleLike>;
+}
+
+interface WakeLockSentinelLike {
+  release(): Promise<void>;
 }
 
 function element<T extends HTMLElement>(id: string): T {
@@ -70,6 +76,74 @@ function createProgressRenderer(
   };
 }
 
+function createWakeLockGuard() {
+  let activeCount = 0;
+  let requesting = false;
+  let sentinel: WakeLockSentinelLike | undefined;
+
+  const acquire = async () => {
+    activeCount += 1;
+    if (sentinel || requesting) {
+      return;
+    }
+    requesting = true;
+    try {
+      const wakeLock = (navigator as Navigator & {
+        wakeLock?: { request(type: "screen"): Promise<WakeLockSentinelLike> };
+      }).wakeLock;
+      const acquired = await wakeLock?.request("screen");
+      if (!acquired) {
+        return;
+      }
+      if (activeCount === 0) {
+        void acquired.release().catch(() => {});
+      } else {
+        sentinel = acquired;
+      }
+    } catch {
+      // Ignore when Wake Lock is unsupported or denied.
+    } finally {
+      requesting = false;
+    }
+  };
+
+  const release = () => {
+    activeCount = Math.max(0, activeCount - 1);
+    if (activeCount === 0 && sentinel) {
+      const current = sentinel;
+      sentinel = undefined;
+      void current.release().catch(() => {});
+    }
+  };
+
+  return { acquire, release };
+}
+
+function createDownloadShelf(container: HTMLElement, list: HTMLElement) {
+  const items: SavedDownload[] = [];
+
+  const clear = () => {
+    for (const item of items.splice(0)) {
+      item.dispose();
+    }
+    list.replaceChildren();
+    container.hidden = true;
+  };
+
+  const add = (item: SavedDownload) => {
+    items.push(item);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "download-chip";
+    button.textContent = `保存 ${item.name}`;
+    button.addEventListener("click", () => item.triggerDownload());
+    list.append(button);
+    container.hidden = false;
+  };
+
+  return { add, clear };
+}
+
 async function loadConfig(): Promise<AppConfig> {
   const response = await fetch("/api/config", { cache: "no-store" });
   if (!response.ok) {
@@ -83,43 +157,263 @@ function senderSessionId(): string | undefined {
   return match?.[1];
 }
 
+function hasDroppedDirectory(dataTransfer: DataTransfer): boolean {
+  for (const item of Array.from(dataTransfer.items ?? [])) {
+    const entry = (item as DataTransferItem & {
+      webkitGetAsEntry?: () => { isDirectory?: boolean } | null;
+    }).webkitGetAsEntry?.();
+    if (entry?.isDirectory) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function runReceiver(config: AppConfig): Promise<void> {
   const view = element<HTMLElement>("receiver-view");
-  const startView = element<HTMLElement>("receiver-start");
-  const sessionView = element<HTMLElement>("receiver-session");
-  const chooseButton = element<HTMLButtonElement>("choose-directory");
-  const hint = element<HTMLElement>("receiver-hint");
+  const qrFrame = element<HTMLElement>("qr-frame");
   const qrCode = element<HTMLImageElement>("qr-code");
   const status = element<HTMLElement>("receiver-status");
+  const actions = element<HTMLElement>("receiver-actions");
+  const sendButton = element<HTMLButtonElement>("receiver-send");
+  const fileInput = element<HTMLInputElement>("receiver-file-input");
+  const folderRow = element<HTMLElement>("receiver-folder-row");
+  const chooseDirectoryButton = element<HTMLButtonElement>("choose-directory");
+  const cancelDirectoryButton = element<HTMLButtonElement>("cancel-directory");
+  const hint = element<HTMLElement>("receiver-hint");
   const progress = element<HTMLElement>("receiver-progress");
   const fileLabel = element<HTMLElement>("receiver-file");
   const percentLabel = element<HTMLElement>("receiver-percent");
   const progressBar = element<HTMLElement>("receiver-bar");
+  const downloadsBox = element<HTMLElement>("receiver-downloads");
+  const downloadsList = element<HTMLElement>("receiver-download-list");
   const restart = element<HTMLButtonElement>("receiver-restart");
+
   const renderProgress = createProgressRenderer(progress, percentLabel, progressBar);
+  const wakeLock = createWakeLockGuard();
+  const downloadShelf = createDownloadShelf(downloadsBox, downloadsList);
   const pickerWindow = window as unknown as DirectoryPickerWindow;
+  const supportsDirectoryPicker = typeof pickerWindow.showDirectoryPicker === "function";
+  const fallbackDownloads = new DownloadDirectory({ onSaved: (item) => downloadShelf.add(item) });
 
   view.hidden = false;
-  if (typeof pickerWindow.showDirectoryPicker !== "function") {
-    chooseButton.disabled = true;
-    hint.textContent = "请使用 Chrome 或 Edge";
-    setStatus(status, "当前浏览器无法选择保存位置", "error");
-    return;
-  }
 
   let signaling: SignalingClient | undefined;
   let peer: PeerSession | undefined;
-  let transfer: ReceiverTransfer | undefined;
+  let receiveTransfer: ReceiverTransfer | undefined;
+  let reverseSender: SenderTransfer | undefined;
+  let selectedDirectory: DirectoryHandleLike | undefined;
+  let connectionReady = false;
+  let sendingToPhone = false;
+  let receivingFromPhone = false;
   const pendingChannels: RTCDataChannel[] = [];
   let qrObjectUrl: string | undefined;
 
+  let pendingDirectoryRequest:
+    | {
+        resolve: (directory: DirectoryHandleLike) => void;
+        reject: (error: Error) => void;
+        cleanup: () => void;
+      }
+    | undefined;
+
+  const updateControls = () => {
+    sendButton.disabled = !canChoosePhotos({
+      connectionReady,
+      channelOpen: peer?.reverseChannelOpen ?? false,
+      transferReady: Boolean(reverseSender),
+      sending: sendingToPhone,
+    });
+
+    if (!supportsDirectoryPicker) {
+      chooseDirectoryButton.hidden = true;
+      cancelDirectoryButton.hidden = true;
+      hint.textContent = "当前浏览器不支持选定目录，收到的文件将直接下载到默认下载目录";
+      hint.hidden = false;
+      return;
+    }
+
+    chooseDirectoryButton.disabled = receivingFromPhone && !pendingDirectoryRequest;
+    if (pendingDirectoryRequest) {
+      chooseDirectoryButton.dataset.urgent = "true";
+      cancelDirectoryButton.hidden = false;
+    } else {
+      delete chooseDirectoryButton.dataset.urgent;
+      cancelDirectoryButton.hidden = true;
+      chooseDirectoryButton.textContent = selectedDirectory?.name
+        ? `保存到：${selectedDirectory.name}（更换）`
+        : "选择保存位置";
+    }
+  };
+
   const fail = (message: string) => {
+    if (receivingFromPhone) {
+      receivingFromPhone = false;
+      wakeLock.release();
+    }
     setStatus(status, message, "error");
     restart.hidden = false;
+    updateControls();
   };
+
+  const directorySource: DirectorySource = supportsDirectoryPicker
+    ? {
+        get ready() {
+          return Boolean(selectedDirectory);
+        },
+        resolve(batch, signal) {
+          if (selectedDirectory) {
+            return Promise.resolve(selectedDirectory);
+          }
+          return new Promise<DirectoryHandleLike>((resolve, reject) => {
+            if (signal.aborted) {
+              reject(new Error("接收已取消"));
+              return;
+            }
+            const onAbort = () => {
+              cleanup();
+              reject(new Error("发送端已取消"));
+            };
+            const cleanup = () => {
+              signal.removeEventListener("abort", onAbort);
+              if (pendingDirectoryRequest?.cleanup === cleanup) {
+                pendingDirectoryRequest = undefined;
+              }
+              updateControls();
+            };
+            pendingDirectoryRequest = {
+              resolve: (directory) => {
+                cleanup();
+                resolve(directory);
+              },
+              reject: (error) => {
+                cleanup();
+                reject(error);
+              },
+              cleanup,
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            folderRow.hidden = false;
+            chooseDirectoryButton.textContent = `选择保存位置以接收 ${batch.fileCount} 个文件`;
+            setStatus(status, `手机发来 ${batch.fileCount} 个文件，请先选择保存位置`);
+            updateControls();
+          });
+        },
+      }
+    : fallbackDownloads;
+
+  const sendFilesToPhone = async (files: File[]) => {
+    if (!reverseSender || files.length === 0 || sendingToPhone) {
+      return;
+    }
+    sendingToPhone = true;
+    updateControls();
+    progress.hidden = false;
+    renderProgress(0, files.reduce((sum, file) => sum + file.size, 0));
+    await wakeLock.acquire();
+    try {
+      await reverseSender.send(files);
+      if (!receivingFromPhone) {
+        renderProgress(1, 1);
+        fileLabel.textContent = "发送完成";
+      }
+      setStatus(status, `已发送 ${files.length} 个文件到手机`, "success");
+    } catch (error) {
+      setStatus(status, (error as Error).message, "error");
+    } finally {
+      sendingToPhone = false;
+      wakeLock.release();
+      updateControls();
+    }
+  };
+
+  chooseDirectoryButton.addEventListener("click", async () => {
+    if (!pickerWindow.showDirectoryPicker) {
+      return;
+    }
+    try {
+      const directory = await pickerWindow.showDirectoryPicker({ mode: "readwrite" });
+      selectedDirectory = directory;
+      if (pendingDirectoryRequest) {
+        pendingDirectoryRequest.resolve(directory);
+      } else {
+        updateControls();
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      fail((error as Error).message);
+    }
+  });
+
+  cancelDirectoryButton.addEventListener("click", () => {
+    pendingDirectoryRequest?.reject(new Error("电脑端已取消接收"));
+  });
+
+  sendButton.addEventListener("click", async () => {
+    if (!canUseFileSystemPhotoPicker()) {
+      fileInput.click();
+      return;
+    }
+    try {
+      await sendFilesToPhone(await openFilesWithFileSystemPicker());
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      setStatus(status, (error as Error).message, "error");
+    }
+  });
+
+  fileInput.addEventListener("change", async () => {
+    const files = Array.from(fileInput.files ?? []);
+    fileInput.value = "";
+    await sendFilesToPhone(files);
+  });
+
+  let dragDepth = 0;
+  view.addEventListener("dragenter", (event) => {
+    if (!reverseSender || !peer?.reverseChannelOpen) {
+      return;
+    }
+    event.preventDefault();
+    dragDepth += 1;
+    view.classList.add("is-dragging");
+  });
+  view.addEventListener("dragover", (event) => {
+    if (!reverseSender || !peer?.reverseChannelOpen) {
+      return;
+    }
+    event.preventDefault();
+  });
+  view.addEventListener("dragleave", () => {
+    if (dragDepth === 0) {
+      return;
+    }
+    dragDepth -= 1;
+    if (dragDepth === 0) {
+      view.classList.remove("is-dragging");
+    }
+  });
+  view.addEventListener("drop", async (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    view.classList.remove("is-dragging");
+    if (!reverseSender || !peer?.reverseChannelOpen) {
+      return;
+    }
+    if (event.dataTransfer && hasDroppedDirectory(event.dataTransfer)) {
+      setStatus(status, "暂不支持直接拖拽文件夹，请选择具体文件", "error");
+      return;
+    }
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    await sendFilesToPhone(files);
+  });
 
   restart.addEventListener("click", () => window.location.reload());
   window.addEventListener("beforeunload", () => {
+    fallbackDownloads.disposeAll();
     signaling?.close();
     peer?.close();
     if (qrObjectUrl) {
@@ -127,100 +421,145 @@ async function runReceiver(config: AppConfig): Promise<void> {
     }
   });
 
-  chooseButton.addEventListener("click", async () => {
-    chooseButton.disabled = true;
-    try {
-      const directory = await pickerWindow.showDirectoryPicker({ mode: "readwrite" });
-      const response = await fetch("/api/sessions", { method: "POST" });
-      if (!response.ok) {
-        throw new Error("无法创建传输二维码");
-      }
-      const session = await response.json() as SessionResponse;
+  try {
+    const response = await fetch("/api/sessions", { method: "POST" });
+    if (!response.ok) {
+      throw new Error("无法创建传输二维码");
+    }
+    const session = await response.json() as SessionResponse;
 
-      signaling = new SignalingClient(session.sessionId, "receiver", {
-        onMessage(message: ServerMessage) {
-          if (message.type === "peer-joined") {
-            setStatus(status, "正在连接");
-            void peer?.beginOffer().catch((error) => fail((error as Error).message));
-          } else if (message.type === "peer-left") {
-            peer?.peerLeft();
-            if (!peer?.channelOpen) {
-              setStatus(status, "等待手机扫码");
-            }
-          } else if (message.type === "description" || message.type === "candidate") {
-            void peer?.handleSignal(message).catch((error) => fail((error as Error).message));
-          } else if (message.type === "error" && message.code !== "peer_unavailable") {
-            fail(message.message);
-          }
-        },
-        onClose() {
+    signaling = new SignalingClient(session.sessionId, "receiver", {
+      onMessage(message: ServerMessage) {
+        if (message.type === "peer-joined") {
+          setStatus(status, "正在连接");
+          void peer?.beginOffer().catch((error) => fail((error as Error).message));
+        } else if (message.type === "peer-left") {
+          peer?.peerLeft();
           if (!peer?.channelOpen) {
-            fail("配对连接已断开");
+            qrFrame.hidden = false;
+            actions.hidden = true;
+            setStatus(status, "等待手机扫码");
           }
-        },
-        onError: fail,
-      });
+        } else if (message.type === "description" || message.type === "candidate") {
+          void peer?.handleSignal(message).catch((error) => fail((error as Error).message));
+        } else if (message.type === "error" && message.code !== "peer_unavailable") {
+          fail(message.message);
+        }
+      },
+      onClose() {
+        if (!peer?.channelOpen) {
+          fail("配对连接已断开");
+        }
+      },
+      onError: fail,
+    }, session.receiverToken);
 
-      peer = new PeerSession("receiver", config.iceServers, signaling, {
-        onChannel(channel) {
-          const lane = transferLane(channel.label);
-          if (lane === undefined) {
-            return;
-          }
-          if (lane !== 0) {
-            if (transfer) {
-              transfer.addChannel(channel);
-            } else {
-              pendingChannels.push(channel);
-            }
-            return;
-          }
-
-          transfer = new ReceiverTransfer(channel, directory, {
+    peer = new PeerSession("receiver", config.iceServers, signaling, {
+      onChannel(channel) {
+        if (isReverseChannel(channel.label)) {
+          reverseSender = new SenderTransfer(channel, {
             onFile(name, index, total) {
-              fileLabel.textContent = `${index}/${total} · ${name}`;
-              setStatus(status, "正在接收");
+              fileLabel.textContent = `发送 ${index}/${total} · ${name}`;
+              setStatus(status, "正在发送到手机");
             },
             onProgress: renderProgress,
-            onComplete(fileCount) {
-              renderProgress(1, 1);
-              setStatus(status, `已接收 ${fileCount} 张照片`, "success");
-              fileLabel.textContent = "传输完成";
-            },
-            onError: fail,
           });
-          for (const pending of pendingChannels.splice(0)) {
-            transfer.addChannel(pending);
-          }
-          setStatus(status, "手机已连接", "success");
-        },
-        onState(state) {
-          if (state === "connecting") {
-            transfer = undefined;
-            pendingChannels.length = 0;
-          } else if (state === "disconnected" && !peer?.channelOpen) {
-            setStatus(status, "等待重新连接");
-          }
-        },
-        onError: fail,
-      });
+          updateControls();
+          return;
+        }
 
-      await signaling.connect();
-      qrObjectUrl = URL.createObjectURL(new Blob([session.qrSvg], { type: "image/svg+xml" }));
-      qrCode.src = qrObjectUrl;
-      startView.hidden = true;
-      sessionView.hidden = false;
-      setStatus(status, "等待手机扫码");
-    } catch (error) {
-      chooseButton.disabled = false;
-      if (error instanceof DOMException && error.name === "AbortError") {
-        return;
-      }
-      fail((error as Error).message);
-      startView.hidden = true;
-      sessionView.hidden = false;
-    }
-  });
+        const lane = transferLane(channel.label);
+        if (lane === undefined) {
+          return;
+        }
+        if (lane !== 0) {
+          if (receiveTransfer) {
+            receiveTransfer.addChannel(channel);
+          } else {
+            pendingChannels.push(channel);
+          }
+          return;
+        }
+
+        receiveTransfer = new ReceiverTransfer(channel, directorySource, {
+          onFile(name, index, total) {
+            if (!receivingFromPhone) {
+              receivingFromPhone = true;
+              if (!supportsDirectoryPicker) {
+                downloadShelf.clear();
+              }
+              void wakeLock.acquire();
+              updateControls();
+            }
+            fileLabel.textContent = `接收 ${index}/${total} · ${name}`;
+            setStatus(status, "正在接收手机文件");
+          },
+          onProgress: renderProgress,
+          onComplete(fileCount) {
+            if (receivingFromPhone) {
+              receivingFromPhone = false;
+              wakeLock.release();
+            }
+            if (!sendingToPhone) {
+              renderProgress(1, 1);
+              fileLabel.textContent = "接收完成";
+            }
+            setStatus(status, `已接收 ${fileCount} 个文件`, "success");
+            updateControls();
+          },
+          onError: fail,
+        });
+        for (const pending of pendingChannels.splice(0)) {
+          receiveTransfer.addChannel(pending);
+        }
+        qrFrame.hidden = true;
+        actions.hidden = false;
+        folderRow.hidden = false;
+        restart.hidden = false;
+        setStatus(status, "手机已连接", "success");
+        updateControls();
+      },
+      onChannelClosed() {
+        updateControls();
+      },
+      onState(state) {
+        if (state === "connecting") {
+          connectionReady = false;
+          receiveTransfer = undefined;
+          reverseSender = undefined;
+          pendingChannels.length = 0;
+          updateControls();
+        } else if (state === "connected") {
+          connectionReady = true;
+          if (!sendingToPhone && !receivingFromPhone && !pendingDirectoryRequest && peer?.channelOpen) {
+            setStatus(status, "手机已连接", "success");
+          }
+          updateControls();
+        } else if (state === "disconnected") {
+          connectionReady = false;
+          if (!peer?.channelOpen) {
+            setStatus(status, "连接已断开", "error");
+            restart.hidden = false;
+          }
+          updateControls();
+        } else if (state === "closed") {
+          connectionReady = false;
+          updateControls();
+        }
+      },
+      onError: fail,
+    });
+
+    await signaling.connect();
+    qrObjectUrl = URL.createObjectURL(new Blob([session.qrSvg], { type: "image/svg+xml" }));
+    qrCode.src = qrObjectUrl;
+    qrFrame.hidden = false;
+    folderRow.hidden = false;
+    setStatus(status, "等待手机扫码");
+    updateControls();
+  } catch (error) {
+    fail((error as Error).message);
+  }
 }
 
 async function runSender(sessionId: string, config: AppConfig): Promise<void> {
@@ -232,13 +571,23 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
   const fileLabel = element<HTMLElement>("sender-file");
   const percentLabel = element<HTMLElement>("sender-percent");
   const progressBar = element<HTMLElement>("sender-bar");
+  const downloadsBox = element<HTMLElement>("sender-downloads");
+  const downloadsList = element<HTMLElement>("sender-download-list");
+
   const renderProgress = createProgressRenderer(progress, percentLabel, progressBar);
+  const wakeLock = createWakeLockGuard();
+  const downloadShelf = createDownloadShelf(downloadsBox, downloadsList);
+  const mobileDownloads = new DownloadDirectory({
+    onSaved: (item) => downloadShelf.add(item),
+  });
 
   view.hidden = false;
   let transfer: SenderTransfer | undefined;
+  let reverseReceiver: ReceiverTransfer | undefined;
   let peer: PeerSession | undefined;
   let connectionReady = false;
   let sending = false;
+  let receivingFromMac = false;
   const pendingChannels: RTCDataChannel[] = [];
 
   const updateChooseButton = () => {
@@ -251,6 +600,10 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
   };
 
   const fail = (message: string) => {
+    if (receivingFromMac) {
+      receivingFromMac = false;
+      wakeLock.release();
+    }
     setStatus(status, message, "error");
     updateChooseButton();
   };
@@ -275,6 +628,34 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
 
   peer = new PeerSession("sender", config.iceServers, signaling, {
     onChannel(channel) {
+      if (isReverseChannel(channel.label)) {
+        reverseReceiver = new ReceiverTransfer(channel, mobileDownloads, {
+          onFile(name, index, total) {
+            if (!receivingFromMac) {
+              receivingFromMac = true;
+              downloadShelf.clear();
+              void wakeLock.acquire();
+            }
+            fileLabel.textContent = `接收 ${index}/${total} · ${name}`;
+            setStatus(status, "正在接收电脑文件");
+          },
+          onProgress: renderProgress,
+          onComplete(fileCount) {
+            if (receivingFromMac) {
+              receivingFromMac = false;
+              wakeLock.release();
+            }
+            if (!sending) {
+              renderProgress(1, 1);
+              fileLabel.textContent = "接收完成";
+            }
+            setStatus(status, `已接收 ${fileCount} 个文件`, "success");
+          },
+          onError: fail,
+        });
+        return;
+      }
+
       const lane = transferLane(channel.label);
       if (lane === undefined) {
         return;
@@ -290,10 +671,13 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
 
       transfer = new SenderTransfer(channel, {
         onFile(name, index, total) {
-          fileLabel.textContent = `${index}/${total} · ${name}`;
+          fileLabel.textContent = `发送 ${index}/${total} · ${name}`;
           setStatus(status, "正在发送");
         },
         onProgress: renderProgress,
+        onWaiting(message) {
+          setStatus(status, message);
+        },
       });
       for (const pending of pendingChannels.splice(0)) {
         transfer.addChannel(pending);
@@ -305,11 +689,15 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
       if (state === "connecting") {
         connectionReady = false;
         transfer = undefined;
+        reverseReceiver = undefined;
         pendingChannels.length = 0;
         updateChooseButton();
         setStatus(status, "正在连接");
       } else if (state === "connected") {
         connectionReady = true;
+        if (!sending && !receivingFromMac && peer?.channelOpen) {
+          setStatus(status, "已连接", "success");
+        }
         updateChooseButton();
       } else if (state === "disconnected") {
         connectionReady = false;
@@ -330,24 +718,24 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
     if (!transfer || files.length === 0) {
       return;
     }
-    if (files.some((file) => !isSupportedPhoto(file))) {
-      fail("请选择 JPG、HEIC、PNG、WebP、AVIF 或 GIF 照片");
-      return;
-    }
 
     sending = true;
     updateChooseButton();
     progress.hidden = false;
     renderProgress(0, files.reduce((sum, file) => sum + file.size, 0));
+    await wakeLock.acquire();
     try {
       await transfer.send(files);
-      renderProgress(1, 1);
-      setStatus(status, `已发送 ${files.length} 张照片`, "success");
-      fileLabel.textContent = "传输完成";
+      if (!receivingFromMac) {
+        renderProgress(1, 1);
+        fileLabel.textContent = "发送完成";
+      }
+      setStatus(status, `已发送 ${files.length} 个文件`, "success");
     } catch (error) {
       fail((error as Error).message);
     } finally {
       sending = false;
+      wakeLock.release();
       updateChooseButton();
     }
   };
@@ -358,7 +746,7 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
       return;
     }
     try {
-      await sendFiles(await openPhotosWithFileSystemPicker());
+      await sendFiles(await openFilesWithFileSystemPicker());
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return;
@@ -374,9 +762,13 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
   });
 
   window.addEventListener("beforeunload", () => {
+    mobileDownloads.disposeAll();
     signaling.close();
     peer?.close();
   });
+
+  // Keep reference to avoid unused variable warnings in strict mode.
+  void reverseReceiver;
 
   try {
     await signaling.connect();

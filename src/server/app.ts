@@ -12,6 +12,7 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{20,64}$/;
 const STATIC_FILES = new Set([
   "/app.js",
   "/favicon.svg",
+  "/mobile-sink.js",
   "/peer.js",
   "/photo-picker.js",
   "/receiver-transfer.js",
@@ -22,10 +23,14 @@ const STATIC_FILES = new Set([
   "/transfer-protocol.js",
 ]);
 const SESSION_RATE_WINDOW_MS = 10_000;
-const SESSION_RATE_LIMIT = 10;
+const SESSION_RATE_LIMIT_PER_IP = 10;
+const SESSION_RATE_LIMIT_GLOBAL = 120;
+const WS_RATE_LIMIT_PER_IP = 30;
+const MAX_RATE_KEYS = 2_000;
 
 const ERROR_MESSAGES = {
   session_not_found: "二维码已失效",
+  receiver_unauthorized: "接收端身份验证失败",
   receiver_exists: "接收页面已在其他窗口打开",
   receiver_unavailable: "电脑端尚未准备好",
   session_busy: "已有手机连接",
@@ -62,22 +67,66 @@ function requestBaseUrl(request: IncomingMessage, config: TossConfig): URL {
   return new URL(`${requestProtocol(request)}://${host}/`);
 }
 
-function hasAllowedOrigin(request: IncomingMessage): boolean {
+function clientKey(request: IncomingMessage, config: TossConfig): string {
+  if (config.publicBaseUrl) {
+    const forwarded = firstHeader(request.headers["x-forwarded-for"]);
+    if (forwarded) {
+      return forwarded;
+    }
+  }
+  return request.socket.remoteAddress ?? "unknown";
+}
+
+function createRateLimiter(limitPerKey: number, globalLimit: number, windowMs: number) {
+  let windowStartedAt = Date.now();
+  let globalCount = 0;
+  const counts = new Map<string, number>();
+
+  return (key: string): boolean => {
+    const now = Date.now();
+    if (now - windowStartedAt >= windowMs) {
+      windowStartedAt = now;
+      globalCount = 0;
+      counts.clear();
+    }
+    if (globalCount >= globalLimit) {
+      return false;
+    }
+    const current = counts.get(key) ?? 0;
+    if (current >= limitPerKey) {
+      return false;
+    }
+    if (!counts.has(key) && counts.size >= MAX_RATE_KEYS) {
+      return false;
+    }
+    counts.set(key, current + 1);
+    globalCount += 1;
+    return true;
+  };
+}
+
+function hasAllowedOrigin(request: IncomingMessage, config: TossConfig): boolean {
   const origin = firstHeader(request.headers.origin);
   if (!origin) {
     return true;
   }
 
-  const host = requestHost(request);
-  if (!host) {
-    return false;
-  }
-
+  let originHost: string;
   try {
-    return new URL(origin).host === host;
+    originHost = new URL(origin).host;
   } catch {
     return false;
   }
+
+  if (config.publicBaseUrl) {
+    return (
+      originHost === config.publicBaseUrl.host ||
+      originHost === firstHeader(request.headers.host)
+    );
+  }
+
+  const host = requestHost(request);
+  return Boolean(host) && originHost === host;
 }
 
 function setSecurityHeaders(response: ServerResponse): void {
@@ -164,21 +213,16 @@ function sendSocket(socket: WebSocket, value: unknown): void {
 
 export function createTossServer(config: TossConfig): RunningServer {
   const sessions = new SessionStore();
-  let sessionWindowStartedAt = Date.now();
-  let sessionsCreatedInWindow = 0;
-
-  const reserveSessionSlot = (): boolean => {
-    const now = Date.now();
-    if (now - sessionWindowStartedAt >= SESSION_RATE_WINDOW_MS) {
-      sessionWindowStartedAt = now;
-      sessionsCreatedInWindow = 0;
-    }
-    if (sessionsCreatedInWindow >= SESSION_RATE_LIMIT) {
-      return false;
-    }
-    sessionsCreatedInWindow += 1;
-    return true;
-  };
+  const reserveSessionSlot = createRateLimiter(
+    SESSION_RATE_LIMIT_PER_IP,
+    SESSION_RATE_LIMIT_GLOBAL,
+    SESSION_RATE_WINDOW_MS,
+  );
+  const reserveWsSlot = createRateLimiter(
+    WS_RATE_LIMIT_PER_IP,
+    SESSION_RATE_LIMIT_GLOBAL * 3,
+    SESSION_RATE_WINDOW_MS,
+  );
 
   const server = createServer(async (request, response) => {
     setSecurityHeaders(response);
@@ -197,11 +241,11 @@ export function createTossServer(config: TossConfig): RunningServer {
       }
 
       if (request.method === "POST" && url.pathname === "/api/sessions") {
-        if (!hasAllowedOrigin(request)) {
+        if (!hasAllowedOrigin(request, config)) {
           sendJson(response, 403, { error: "origin_not_allowed" });
           return;
         }
-        if (!reserveSessionSlot()) {
+        if (!reserveSessionSlot(clientKey(request, config))) {
           response.setHeader("Retry-After", String(SESSION_RATE_WINDOW_MS / 1_000));
           sendJson(response, 429, { error: "rate_limited" });
           return;
@@ -218,6 +262,7 @@ export function createTossServer(config: TossConfig): RunningServer {
         });
         sendJson(response, 201, {
           sessionId: session.id,
+          receiverToken: session.receiverToken,
           senderUrl,
           expiresAt: session.expiresAt,
           qrSvg,
@@ -246,27 +291,35 @@ export function createTossServer(config: TossConfig): RunningServer {
     maxPayload: 64 * 1024,
     perMessageDeflate: false,
   });
-  const liveSockets = new WeakSet<WebSocket>();
+  const missedPongs = new Map<WebSocket, number>();
+  const MAX_MISSED_PONGS = 3;
 
   server.on("upgrade", (request, socket, head) => {
     const url = new URL(request.url ?? "/", "http://toss.local");
     const sessionId = url.searchParams.get("session") ?? "";
     const role = url.searchParams.get("role");
+    const token = url.searchParams.get("token") ?? undefined;
 
     if (
       url.pathname !== "/ws" ||
       !SESSION_ID_PATTERN.test(sessionId) ||
       (role !== "receiver" && role !== "sender") ||
-      !hasAllowedOrigin(request)
+      !hasAllowedOrigin(request, config)
     ) {
       socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
 
+    if (!reserveWsSlot(clientKey(request, config))) {
+      socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
     webSockets.handleUpgrade(request, socket, head, (webSocket) => {
       const peerRole: PeerRole = role;
-      const result = sessions.attach(sessionId, peerRole, webSocket);
+      const result = sessions.attach(sessionId, peerRole, webSocket, token);
       if (!result.ok) {
         sendSocket(webSocket, {
           type: "error",
@@ -277,7 +330,7 @@ export function createTossServer(config: TossConfig): RunningServer {
         return;
       }
 
-      liveSockets.add(webSocket);
+      missedPongs.set(webSocket, 0);
       sendSocket(webSocket, {
         type: "ready",
         role: peerRole,
@@ -288,7 +341,7 @@ export function createTossServer(config: TossConfig): RunningServer {
         sendSocket(result.peer as WebSocket, { type: "peer-joined" });
       }
 
-      webSocket.on("pong", () => liveSockets.add(webSocket));
+      webSocket.on("pong", () => missedPongs.set(webSocket, 0));
 
       webSocket.on("message", (data, isBinary) => {
         if (isBinary) {
@@ -319,6 +372,7 @@ export function createTossServer(config: TossConfig): RunningServer {
       });
 
       webSocket.on("close", () => {
+        missedPongs.delete(webSocket);
         const peer = sessions.detach(sessionId, peerRole, webSocket);
         if (peer?.readyState === WebSocket.OPEN) {
           peer.send(JSON.stringify({ type: "peer-left" }));
@@ -336,11 +390,13 @@ export function createTossServer(config: TossConfig): RunningServer {
 
   const heartbeatTimer = setInterval(() => {
     for (const socket of webSockets.clients) {
-      if (!liveSockets.has(socket)) {
+      const missed = missedPongs.get(socket) ?? 0;
+      if (missed >= MAX_MISSED_PONGS) {
+        missedPongs.delete(socket);
         socket.terminate();
         continue;
       }
-      liveSockets.delete(socket);
+      missedPongs.set(socket, missed + 1);
       socket.ping();
     }
   }, 30_000);
