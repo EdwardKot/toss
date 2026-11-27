@@ -6,7 +6,6 @@ export type TransferMessage =
       totalBytes: number;
       fileNames?: string[];
     }
-  | { type: "batch-waiting"; batchId: string; message: string }
   | { type: "batch-ready"; batchId: string }
   | {
       type: "file-start";
@@ -65,7 +64,6 @@ export function decodeChunk(
 
 const MESSAGE_TYPES = new Set([
   "batch-start",
-  "batch-waiting",
   "batch-ready",
   "file-start",
   "file-ready",

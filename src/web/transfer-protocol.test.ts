@@ -23,10 +23,6 @@ test("parses only known control message kinds", () => {
     { type: "file-ready", fileId: "one" },
   );
   assert.deepEqual(
-    parseControl(JSON.stringify({ type: "batch-waiting", batchId: "b1", message: "等待中" })),
-    { type: "batch-waiting", batchId: "b1", message: "等待中" },
-  );
-  assert.deepEqual(
     parseControl(JSON.stringify({ type: "batch-ready", batchId: "b1" })),
     { type: "batch-ready", batchId: "b1" },
   );

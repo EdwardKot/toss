@@ -1,3 +1,9 @@
+import {
+  clearSavedDirectoryHandle,
+  loadSavedDirectoryHandle,
+  saveDirectoryHandle,
+  type PersistedDirectoryHandle,
+} from "./directory-store.js";
 import { DownloadDirectory, type SavedDownload } from "./mobile-sink.js";
 import { PeerSession } from "./peer.js";
 import {
@@ -7,7 +13,6 @@ import {
 import {
   ReceiverTransfer,
   type DirectoryHandleLike,
-  type DirectorySource,
 } from "./receiver-transfer.js";
 import { canChoosePhotos } from "./sender-controls.js";
 import { SenderTransfer } from "./sender-transfer.js";
@@ -27,7 +32,11 @@ interface SessionResponse {
 }
 
 interface DirectoryPickerWindow extends Window {
-  showDirectoryPicker?(options?: { mode?: "read" | "readwrite" }): Promise<DirectoryHandleLike>;
+  showDirectoryPicker?(options?: {
+    id?: string;
+    mode?: "read" | "readwrite";
+    startIn?: "desktop" | "documents" | "downloads" | "music" | "pictures" | "videos";
+  }): Promise<PersistedDirectoryHandle>;
 }
 
 interface WakeLockSentinelLike {
@@ -178,8 +187,9 @@ async function runReceiver(config: AppConfig): Promise<void> {
   const sendButton = element<HTMLButtonElement>("receiver-send");
   const fileInput = element<HTMLInputElement>("receiver-file-input");
   const folderRow = element<HTMLElement>("receiver-folder-row");
+  const restoreDirectoryButton = element<HTMLButtonElement>("restore-directory");
   const chooseDirectoryButton = element<HTMLButtonElement>("choose-directory");
-  const cancelDirectoryButton = element<HTMLButtonElement>("cancel-directory");
+  const useDefaultDownloadButton = element<HTMLButtonElement>("use-default-download");
   const hint = element<HTMLElement>("receiver-hint");
   const progress = element<HTMLElement>("receiver-progress");
   const fileLabel = element<HTMLElement>("receiver-file");
@@ -194,7 +204,10 @@ async function runReceiver(config: AppConfig): Promise<void> {
   const downloadShelf = createDownloadShelf(downloadsBox, downloadsList);
   const pickerWindow = window as unknown as DirectoryPickerWindow;
   const supportsDirectoryPicker = typeof pickerWindow.showDirectoryPicker === "function";
-  const fallbackDownloads = new DownloadDirectory({ onSaved: (item) => downloadShelf.add(item) });
+  const desktopDownloads = new DownloadDirectory({
+    batchZip: true,
+    onSaved: (item) => downloadShelf.add(item),
+  });
 
   view.hidden = false;
 
@@ -202,20 +215,15 @@ async function runReceiver(config: AppConfig): Promise<void> {
   let peer: PeerSession | undefined;
   let receiveTransfer: ReceiverTransfer | undefined;
   let reverseSender: SenderTransfer | undefined;
-  let selectedDirectory: DirectoryHandleLike | undefined;
+  let selectedDirectory: PersistedDirectoryHandle | undefined;
+  let rememberedDirectory: PersistedDirectoryHandle | undefined;
+  let directoryUserTouched = false;
+  let batchUsedDownloads = false;
   let connectionReady = false;
   let sendingToPhone = false;
   let receivingFromPhone = false;
   const pendingChannels: RTCDataChannel[] = [];
   let qrObjectUrl: string | undefined;
-
-  let pendingDirectoryRequest:
-    | {
-        resolve: (directory: DirectoryHandleLike) => void;
-        reject: (error: Error) => void;
-        cleanup: () => void;
-      }
-    | undefined;
 
   const updateControls = () => {
     sendButton.disabled = !canChoosePhotos({
@@ -226,23 +234,41 @@ async function runReceiver(config: AppConfig): Promise<void> {
     });
 
     if (!supportsDirectoryPicker) {
+      restoreDirectoryButton.hidden = true;
       chooseDirectoryButton.hidden = true;
-      cancelDirectoryButton.hidden = true;
-      hint.textContent = "当前浏览器不支持选定目录，收到的文件将直接下载到默认下载目录";
-      hint.hidden = false;
+      useDefaultDownloadButton.hidden = true;
+      hint.textContent = "默认保存到「下载」（多文件自动无压缩打包 ZIP）";
       return;
     }
 
-    chooseDirectoryButton.disabled = receivingFromPhone && !pendingDirectoryRequest;
-    if (pendingDirectoryRequest) {
-      chooseDirectoryButton.dataset.urgent = "true";
-      cancelDirectoryButton.hidden = false;
+    restoreDirectoryButton.disabled = receivingFromPhone;
+    chooseDirectoryButton.disabled = receivingFromPhone;
+    useDefaultDownloadButton.disabled = receivingFromPhone;
+
+    if (selectedDirectory) {
+      restoreDirectoryButton.hidden = true;
+      chooseDirectoryButton.className = "secondary";
+      chooseDirectoryButton.textContent = `直写目录：${selectedDirectory.name}（更换）`;
+      chooseDirectoryButton.hidden = false;
+      useDefaultDownloadButton.hidden = false;
+      hint.textContent = "文件将直接写入所选子目录，不打包 ZIP";
+      return;
+    }
+
+    useDefaultDownloadButton.hidden = true;
+    if (rememberedDirectory) {
+      restoreDirectoryButton.textContent = `直写到「${rememberedDirectory.name}」`;
+      restoreDirectoryButton.hidden = false;
+      chooseDirectoryButton.className = "text-button";
+      chooseDirectoryButton.textContent = "换个子目录";
+      chooseDirectoryButton.hidden = false;
+      hint.textContent = "默认保存到「下载」（多文件无压缩打包 ZIP）；可一键恢复上次目录直写";
     } else {
-      delete chooseDirectoryButton.dataset.urgent;
-      cancelDirectoryButton.hidden = true;
-      chooseDirectoryButton.textContent = selectedDirectory?.name
-        ? `保存到：${selectedDirectory.name}（更换）`
-        : "选择保存位置";
+      restoreDirectoryButton.hidden = true;
+      chooseDirectoryButton.className = "secondary";
+      chooseDirectoryButton.textContent = "选择保存位置（可选）";
+      chooseDirectoryButton.hidden = false;
+      hint.textContent = "默认保存到「下载」（多文件无压缩打包 ZIP）；超大批量可选子目录直写";
     }
   };
 
@@ -256,51 +282,10 @@ async function runReceiver(config: AppConfig): Promise<void> {
     updateControls();
   };
 
-  const directorySource: DirectorySource = supportsDirectoryPicker
-    ? {
-        get ready() {
-          return Boolean(selectedDirectory);
-        },
-        resolve(batch, signal) {
-          if (selectedDirectory) {
-            return Promise.resolve(selectedDirectory);
-          }
-          return new Promise<DirectoryHandleLike>((resolve, reject) => {
-            if (signal.aborted) {
-              reject(new Error("接收已取消"));
-              return;
-            }
-            const onAbort = () => {
-              cleanup();
-              reject(new Error("发送端已取消"));
-            };
-            const cleanup = () => {
-              signal.removeEventListener("abort", onAbort);
-              if (pendingDirectoryRequest?.cleanup === cleanup) {
-                pendingDirectoryRequest = undefined;
-              }
-              updateControls();
-            };
-            pendingDirectoryRequest = {
-              resolve: (directory) => {
-                cleanup();
-                resolve(directory);
-              },
-              reject: (error) => {
-                cleanup();
-                reject(error);
-              },
-              cleanup,
-            };
-            signal.addEventListener("abort", onAbort, { once: true });
-            folderRow.hidden = false;
-            chooseDirectoryButton.textContent = `选择保存位置以接收 ${batch.fileCount} 个文件`;
-            setStatus(status, `手机发来 ${batch.fileCount} 个文件，请先选择保存位置`);
-            updateControls();
-          });
-        },
-      }
-    : fallbackDownloads;
+  const currentReceiveDirectory = (): DirectoryHandleLike => {
+    batchUsedDownloads = !selectedDirectory;
+    return selectedDirectory ?? desktopDownloads;
+  };
 
   const sendFilesToPhone = async (files: File[]) => {
     if (!reverseSender || files.length === 0 || sendingToPhone) {
@@ -327,28 +312,85 @@ async function runReceiver(config: AppConfig): Promise<void> {
     }
   };
 
-  chooseDirectoryButton.addEventListener("click", async () => {
-    if (!pickerWindow.showDirectoryPicker) {
+  if (supportsDirectoryPicker) {
+    void loadSavedDirectoryHandle().then(async (saved) => {
+      if (!saved || directoryUserTouched) {
+        return;
+      }
+      rememberedDirectory = saved;
+      try {
+        if (
+          !receivingFromPhone &&
+          (await saved.queryPermission?.({ mode: "readwrite" })) === "granted" &&
+          !directoryUserTouched
+        ) {
+          selectedDirectory = saved;
+        }
+      } catch {
+        // Keep handle for user-gesture permission prompt.
+      }
+      updateControls();
+    });
+  }
+
+  restoreDirectoryButton.addEventListener("click", async () => {
+    if (!rememberedDirectory || receivingFromPhone) {
       return;
     }
     try {
-      const directory = await pickerWindow.showDirectoryPicker({ mode: "readwrite" });
-      selectedDirectory = directory;
-      if (pendingDirectoryRequest) {
-        pendingDirectoryRequest.resolve(directory);
-      } else {
+      const state = await rememberedDirectory.requestPermission?.({ mode: "readwrite" }) ?? "granted";
+      if (state === "granted") {
+        directoryUserTouched = true;
+        selectedDirectory = rememberedDirectory;
         updateControls();
       }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "NotFoundError") {
+        directoryUserTouched = true;
+        rememberedDirectory = undefined;
+        await clearSavedDirectoryHandle();
+        setStatus(status, "上次记住的子目录已不存在，已保持默认保存到下载目录", "error");
+        updateControls();
+        return;
+      }
+      setStatus(status, "无法恢复目录权限，请重新选择子目录", "error");
+    }
+  });
+
+  chooseDirectoryButton.addEventListener("click", async () => {
+    if (!pickerWindow.showDirectoryPicker || receivingFromPhone) {
+      return;
+    }
+    try {
+      const directory = await pickerWindow.showDirectoryPicker({
+        id: "toss-receive",
+        mode: "readwrite",
+        startIn: "downloads",
+      });
+      directoryUserTouched = true;
+      selectedDirectory = directory;
+      rememberedDirectory = directory;
+      await saveDirectoryHandle(directory);
+      updateControls();
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return;
       }
-      fail((error as Error).message);
+      if (error instanceof DOMException && error.name === "SecurityError") {
+        setStatus(status, "浏览器限制不能直选桌面或下载根目录，请在其中新建子文件夹后再选", "error");
+        return;
+      }
+      setStatus(status, (error as Error).message, "error");
     }
   });
 
-  cancelDirectoryButton.addEventListener("click", () => {
-    pendingDirectoryRequest?.reject(new Error("电脑端已取消接收"));
+  useDefaultDownloadButton.addEventListener("click", () => {
+    if (receivingFromPhone) {
+      return;
+    }
+    directoryUserTouched = true;
+    selectedDirectory = undefined;
+    updateControls();
   });
 
   sendButton.addEventListener("click", async () => {
@@ -413,7 +455,7 @@ async function runReceiver(config: AppConfig): Promise<void> {
 
   restart.addEventListener("click", () => window.location.reload());
   window.addEventListener("beforeunload", () => {
-    fallbackDownloads.disposeAll();
+    desktopDownloads.disposeAll();
     signaling?.close();
     peer?.close();
     if (qrObjectUrl) {
@@ -481,11 +523,11 @@ async function runReceiver(config: AppConfig): Promise<void> {
           return;
         }
 
-        receiveTransfer = new ReceiverTransfer(channel, directorySource, {
+        receiveTransfer = new ReceiverTransfer(channel, currentReceiveDirectory, {
           onFile(name, index, total) {
             if (!receivingFromPhone) {
               receivingFromPhone = true;
-              if (!supportsDirectoryPicker) {
+              if (batchUsedDownloads) {
                 downloadShelf.clear();
               }
               void wakeLock.acquire();
@@ -504,7 +546,10 @@ async function runReceiver(config: AppConfig): Promise<void> {
               renderProgress(1, 1);
               fileLabel.textContent = "接收完成";
             }
-            setStatus(status, `已接收 ${fileCount} 个文件`, "success");
+            const summary = batchUsedDownloads && fileCount >= 2
+              ? `已打包保存 ${fileCount} 个文件（ZIP）`
+              : `已接收 ${fileCount} 个文件`;
+            setStatus(status, summary, "success");
             updateControls();
           },
           onError: fail,
@@ -531,7 +576,7 @@ async function runReceiver(config: AppConfig): Promise<void> {
           updateControls();
         } else if (state === "connected") {
           connectionReady = true;
-          if (!sendingToPhone && !receivingFromPhone && !pendingDirectoryRequest && peer?.channelOpen) {
+          if (!sendingToPhone && !receivingFromPhone && peer?.channelOpen) {
             setStatus(status, "手机已连接", "success");
           }
           updateControls();
@@ -675,9 +720,6 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
           setStatus(status, "正在发送");
         },
         onProgress: renderProgress,
-        onWaiting(message) {
-          setStatus(status, message);
-        },
       });
       for (const pending of pendingChannels.splice(0)) {
         transfer.addChannel(pending);
@@ -767,7 +809,6 @@ async function runSender(sessionId: string, config: AppConfig): Promise<void> {
     peer?.close();
   });
 
-  // Keep reference to avoid unused variable warnings in strict mode.
   void reverseReceiver;
 
   try {

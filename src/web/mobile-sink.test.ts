@@ -128,3 +128,70 @@ test("falls back to Blob download when OPFS is unavailable", async () => {
   assert.deepEqual(downloads, ["notes.pdf"]);
   directory.disposeAll();
 });
+
+test("batchZip mode downloads single file directly and packs multiple files into one Store ZIP", async () => {
+  const opfs = new FakeOpfsDirectory();
+  const saved: SavedDownload[] = [];
+  const downloads: string[] = [];
+  const directory = new DownloadDirectory({
+    batchZip: true,
+    archiveName: () => "toss-bundle.zip",
+    onSaved: (item) => saved.push(item),
+    getOpfsRoot: async () => opfs,
+    triggerAnchor: (_url, name) => downloads.push(name),
+  });
+
+  // Single file batch: downloads raw file directly.
+  directory.beginBatch({ fileCount: 1, totalBytes: 3 });
+  const singleHandle = await directory.getFileHandle("one.jpg", { create: true });
+  const singleWritable = await singleHandle.createWritable();
+  await singleWritable.write(new Uint8Array([1, 2, 3]));
+  await singleWritable.close();
+  directory.commitBatch();
+  assert.deepEqual(downloads, ["one.jpg"]);
+
+  // Multi-file batch: stages in OPFS and emits one ZIP on commitBatch.
+  directory.beginBatch({ fileCount: 2, totalBytes: 5 });
+  const h1 = await directory.getFileHandle("a.jpg", { create: true });
+  const w1 = await h1.createWritable();
+  await w1.write(new Uint8Array([10, 20]));
+  await w1.close();
+  assert.deepEqual(downloads, ["one.jpg"]);
+
+  const h2 = await directory.getFileHandle("b.pdf", { create: true });
+  const w2 = await h2.createWritable();
+  await w2.write(new Uint8Array([30, 40, 50]));
+  await w2.close();
+  assert.deepEqual(downloads, ["one.jpg"]);
+
+  directory.commitBatch();
+  assert.deepEqual(downloads, ["one.jpg", "toss-bundle.zip"]);
+  assert.equal(opfs.files.size, 3);
+
+  directory.disposeAll();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(opfs.files.size, 0);
+});
+
+test("abortBatch cleans staged OPFS files when a multi-file batch fails", async () => {
+  const opfs = new FakeOpfsDirectory();
+  const directory = new DownloadDirectory({
+    batchZip: true,
+    onSaved() {
+      assert.fail("should not emit download on aborted batch");
+    },
+    getOpfsRoot: async () => opfs,
+    triggerAnchor() {},
+  });
+
+  directory.beginBatch({ fileCount: 2, totalBytes: 10 });
+  const h1 = await directory.getFileHandle("done.jpg", { create: true });
+  const w1 = await h1.createWritable();
+  await w1.write(new Uint8Array([1, 2, 3]));
+  await w1.close();
+  assert.equal(opfs.files.size, 1);
+
+  directory.abortBatch();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(opfs.files.size, 0);
+});

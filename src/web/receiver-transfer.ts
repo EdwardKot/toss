@@ -22,17 +22,12 @@ export interface DirectoryHandleLike {
   readonly name?: string;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<FileHandleLike>;
   removeEntry(name: string): Promise<void>;
+  beginBatch?(batch: { fileCount: number; totalBytes: number }): Promise<void> | void;
+  commitBatch?(): Promise<void> | void;
+  abortBatch?(): Promise<void> | void;
 }
 
-export interface LazyDirectorySource {
-  readonly ready: boolean;
-  resolve(
-    batch: { fileCount: number; totalBytes: number },
-    signal: AbortSignal,
-  ): Promise<DirectoryHandleLike>;
-}
-
-export type DirectorySource = DirectoryHandleLike | LazyDirectorySource;
+export type DirectorySource = DirectoryHandleLike | (() => DirectoryHandleLike);
 
 export interface ReceiverCallbacks {
   onFile(name: string, index: number, total: number): void;
@@ -64,10 +59,6 @@ interface ActiveFile {
   finalizing?: Promise<void>;
 }
 
-function isLazyDirectorySource(source: DirectorySource): source is LazyDirectorySource {
-  return typeof (source as LazyDirectorySource).resolve === "function";
-}
-
 function validNonNegativeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && typeof value === "number" && value >= 0;
 }
@@ -95,7 +86,6 @@ export class ReceiverTransfer {
   #failed = false;
   #highestSeq = 0;
   #abortedMaxSeq = 0;
-  #waitingAbort: AbortController | undefined;
   #controlQueue = Promise.resolve();
 
   constructor(
@@ -109,12 +99,6 @@ export class ReceiverTransfer {
     this.#channels.set(0, channel);
 
     channel.addEventListener("message", (event) => {
-      if (this.#waitingAbort) {
-        const parsed = parseControl(event.data);
-        if (parsed?.type === "batch-cancel") {
-          this.#waitingAbort.abort(new Error(parsed.message || "发送端已取消"));
-        }
-      }
       this.#controlQueue = this.#controlQueue
         .then(() => this.#handleControlChannelMessage(event.data))
         .catch((error) => this.#fail((error as Error).message));
@@ -169,7 +153,6 @@ export class ReceiverTransfer {
       case "batch-cancel":
         await this.#cancelBatch(message);
         break;
-      case "batch-waiting":
       case "batch-ready":
       case "file-ready":
       case "file-ack":
@@ -202,37 +185,9 @@ export class ReceiverTransfer {
 
     this.#failed = false;
 
-    let directory: DirectoryHandleLike;
-    if (isLazyDirectorySource(this.#directorySource)) {
-      if (!this.#directorySource.ready) {
-        sendControl(this.#controlChannel, {
-          type: "batch-waiting",
-          batchId: message.batchId,
-          message: "等待电脑选择保存位置",
-        });
-      }
-      const abortController = new AbortController();
-      this.#waitingAbort = abortController;
-      try {
-        directory = await this.#directorySource.resolve(
-          {
-            fileCount: message.fileCount,
-            totalBytes: message.totalBytes,
-          },
-          abortController.signal,
-        );
-      } finally {
-        if (this.#waitingAbort === abortController) {
-          this.#waitingAbort = undefined;
-        }
-      }
-    } else {
-      directory = this.#directorySource;
-    }
-
-    if (this.#failed) {
-      return;
-    }
+    const directory = typeof this.#directorySource === "function"
+      ? this.#directorySource()
+      : this.#directorySource;
 
     if (message.fileNames !== undefined) {
       if (
@@ -253,6 +208,11 @@ export class ReceiverTransfer {
         seen.add(name);
       }
     }
+
+    await directory.beginBatch?.({
+      fileCount: message.fileCount,
+      totalBytes: message.totalBytes,
+    });
 
     this.#batch = {
       id: message.batchId,
@@ -459,6 +419,7 @@ export class ReceiverTransfer {
     }
 
     const batch = this.#batch;
+    await batch.directory.commitBatch?.();
     this.#batch = undefined;
     sendControl(this.#controlChannel, {
       type: "batch-complete",
@@ -486,6 +447,7 @@ export class ReceiverTransfer {
     this.#abortedMaxSeq = Math.max(this.#abortedMaxSeq, this.#highestSeq);
     const directory = this.#batch.directory;
     await this.#abortPartials(directory);
+    await directory.abortBatch?.();
     this.#batch = undefined;
     this.#callbacks.onError(message.message);
   }
@@ -517,9 +479,6 @@ export class ReceiverTransfer {
       return;
     }
     this.#channels.delete(lane);
-    if (lane === 0 && this.#waitingAbort) {
-      this.#waitingAbort.abort(new Error("传输连接已断开"));
-    }
     const file = this.#filesByLane.get(lane);
     if (this.#batch && (lane === 0 || file)) {
       void this.#fail("传输连接已断开", file?.name);
@@ -535,6 +494,7 @@ export class ReceiverTransfer {
     const directory = this.#batch?.directory;
     if (directory) {
       await this.#abortPartials(directory);
+      await directory.abortBatch?.();
     }
     this.#batch = undefined;
 

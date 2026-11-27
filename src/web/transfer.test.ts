@@ -274,28 +274,22 @@ test("preflight rejects existing or duplicate file names before writing any file
   assert.equal(directory.files.has("IMG_DUP.jpg"), false);
 });
 
-test("supports lazy directory selection on the computer with batch-waiting notice", async () => {
-  const [senderChannel, receiverChannel] = channelPair();
-  const directory = new MemoryDirectory();
-  let waitingMessage = "";
-  let releaseDirectory: ((dir: DirectoryHandleLike) => void) | undefined;
-  let picked = false;
+test("packs multi-file batch into a single Store ZIP in default desktop Downloads mode", async () => {
+  const [senderControl, receiverControl] = channelPair("toss");
+  const [senderLaneOne, receiverLaneOne] = channelPair("toss-1");
+  const saved: SavedDownload[] = [];
+  const downloads: string[] = [];
+  const desktopDownloads = new DownloadDirectory({
+    batchZip: true,
+    archiveName: () => "toss-test.zip",
+    onSaved: (item) => saved.push(item),
+    getOpfsRoot: async () => undefined,
+    triggerAnchor: (_url, name) => downloads.push(name),
+  });
 
-  new ReceiverTransfer(
-    receiverChannel as unknown as RTCDataChannel,
-    {
-      get ready() {
-        return picked;
-      },
-      resolve() {
-        return new Promise<DirectoryHandleLike>((resolve) => {
-          releaseDirectory = (dir) => {
-            picked = true;
-            resolve(dir);
-          };
-        });
-      },
-    },
+  const receiver = new ReceiverTransfer(
+    receiverControl as unknown as RTCDataChannel,
+    () => desktopDownloads,
     {
       onFile() {},
       onProgress() {},
@@ -305,22 +299,24 @@ test("supports lazy directory selection on the computer with batch-waiting notic
       },
     },
   );
-  const sender = new SenderTransfer(senderChannel as unknown as RTCDataChannel, {
+  receiver.addChannel(receiverLaneOne as unknown as RTCDataChannel);
+  const sender = new SenderTransfer(senderControl as unknown as RTCDataChannel, {
     onFile() {},
     onProgress() {},
-    onWaiting(message) {
-      waitingMessage = message;
-    },
   });
+  sender.addChannel(senderLaneOne as unknown as RTCDataChannel);
 
-  const sending = sender.send([makeFile("lazy.jpg", [7, 8, 9])]);
-  await new Promise<void>((resolve) => setTimeout(resolve, 10));
-  assert.equal(waitingMessage, "等待电脑选择保存位置");
-  assert.ok(releaseDirectory);
+  await sender.send([makeFile("solo.jpg", [7, 8, 9])]);
+  assert.deepEqual(downloads, ["solo.jpg"]);
 
-  releaseDirectory(directory);
-  await sending;
-  assert.deepEqual([...directory.files.get("lazy.jpg") ?? []], [7, 8, 9]);
+  await sender.send([
+    makeFile("photo-1.jpg", [1, 2, 3]),
+    makeFile("doc-2.pdf", [4, 5, 6, 7], "application/pdf"),
+  ]);
+  assert.deepEqual(downloads, ["solo.jpg", "toss-test.zip"]);
+  assert.equal(saved.length, 2);
+  assert.ok((saved[1]?.size ?? 0) > 7);
+  desktopDownloads.disposeAll();
 });
 
 test("aborts stalled backpressure waiter immediately when another lane fails", async () => {

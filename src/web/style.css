@@ -83,6 +83,14 @@ button {
   width: 100%;
 }
 
+.folder-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
 .primary {
   min-width: 188px;
   min-height: 52px;

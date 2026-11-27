@@ -11,7 +11,6 @@ const HIGH_WATER_MARK = 4 * 1024 * 1024;
 const LOW_WATER_MARK = 1024 * 1024;
 const MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 const RESPONSE_TIMEOUT_MS = 60_000;
-const DIRECTORY_WAIT_TIMEOUT_MS = 180_000;
 
 function randomId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -21,7 +20,6 @@ function randomId(): string {
 export interface SenderCallbacks {
   onFile(name: string, index: number, total: number): void;
   onProgress(sentBytes: number, totalBytes: number): void;
-  onWaiting?(message: string): void;
 }
 
 interface Waiter {
@@ -246,21 +244,6 @@ export class SenderTransfer {
     });
   }
 
-  #extendWaiter(type: TransferMessage["type"], id: string, timeoutMs: number): void {
-    const key = `${type}:${id}`;
-    const waiter = this.#waiters.get(key);
-    if (!waiter) {
-      return;
-    }
-    clearTimeout(waiter.timer);
-    waiter.timer = setTimeout(() => {
-      this.#waiters.delete(key);
-      const error = new Error("对方响应超时");
-      waiter.reject(error);
-      this.#stop(error);
-    }, timeoutMs);
-  }
-
   #handleMessage(value: unknown): void {
     const message = parseControl(value);
     if (!message) {
@@ -269,11 +252,6 @@ export class SenderTransfer {
     if (message.type === "transfer-error") {
       const prefix = message.fileName ? `${message.fileName}：` : "";
       this.#stop(new Error(`${prefix}${message.message}`));
-      return;
-    }
-    if (message.type === "batch-waiting") {
-      this.#extendWaiter("batch-ready", message.batchId, DIRECTORY_WAIT_TIMEOUT_MS);
-      this.#callbacks.onWaiting?.(message.message);
       return;
     }
     if (message.type === "file-ack") {

@@ -11,6 +11,7 @@ const WEB_ROOT = new URL("../web/", import.meta.url);
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{20,64}$/;
 const STATIC_FILES = new Set([
   "/app.js",
+  "/directory-store.js",
   "/favicon.svg",
   "/mobile-sink.js",
   "/peer.js",
@@ -19,6 +20,7 @@ const STATIC_FILES = new Set([
   "/sender-controls.js",
   "/sender-transfer.js",
   "/signaling.js",
+  "/store-zip.js",
   "/style.css",
   "/transfer-protocol.js",
 ]);

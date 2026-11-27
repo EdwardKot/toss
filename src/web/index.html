@@ -31,9 +31,12 @@
           </div>
 
           <div id="receiver-folder-row" class="folder-row" hidden>
-            <button id="choose-directory" class="secondary" type="button">选择保存位置</button>
-            <button id="cancel-directory" class="text-button" type="button" hidden>取消接收</button>
-            <p id="receiver-hint" class="hint" hidden></p>
+            <div class="folder-buttons">
+              <button id="restore-directory" class="secondary" type="button" hidden></button>
+              <button id="choose-directory" class="secondary" type="button">选择保存位置（可选）</button>
+              <button id="use-default-download" class="text-button" type="button" hidden>切回默认下载</button>
+            </div>
+            <p id="receiver-hint" class="hint"></p>
           </div>
 
           <div id="receiver-progress" class="progress-block" hidden>
@@ -45,7 +48,7 @@
           </div>
 
           <div id="receiver-downloads" class="download-box" hidden>
-            <p class="download-hint">已尝试自动保存；如未开始下载，请点击文件保存</p>
+            <p class="download-hint">已自动触发保存到下载目录；如未开始下载，请点击文件保存</p>
             <div id="receiver-download-list" class="download-list"></div>
           </div>
 
